@@ -1,4 +1,4 @@
-# SillyBunny Sync (`sillybunny-sync`, v0.4.0)
+# SillyBunny Sync (`sillybunny-sync`, v0.4.1)
 
 Zero-cloud, zero-dependency, LocalSend-style peer-to-peer sync extension + server plugin for SillyBunny.
 Pair devices with one tap on Wi-Fi (or QR / Tailscale), copy your library over once, and let all your devices compare and update automatically — with automatic per-sync Restore Points and 1-click Undo if anything ever goes wrong.

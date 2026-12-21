@@ -337,13 +337,40 @@ function formatCompactTimestamp(date = new Date()) {
     return date.toISOString().replace(/[-:]/g, '').replace(/\.\d+Z$/, 'Z');
 }
 
-function getRootPrefix(rootReal) {
-    return rootReal.endsWith(path.sep) ? rootReal : `${rootReal}${path.sep}`;
+function realpathSyncNative(targetPath) {
+    if (typeof fs.realpathSync.native === 'function') {
+        return fs.realpathSync.native(targetPath);
+    }
+    return fs.realpathSync(targetPath);
+}
+
+function normalizeForContainment(targetPath) {
+    const resolved = path.resolve(targetPath);
+    return process.platform === 'win32' ? resolved.toLowerCase() : resolved;
+}
+
+function isPathInsideOrEqual(candidatePath, rootPath) {
+    const cand = normalizeForContainment(candidatePath);
+    const root = normalizeForContainment(rootPath);
+    if (cand === root) {
+        return true;
+    }
+    const prefix = root.endsWith(path.sep) ? root : `${root}${path.sep}`;
+    return cand.startsWith(prefix);
+}
+
+function isPathStrictlyInside(candidatePath, rootPath) {
+    const cand = normalizeForContainment(candidatePath);
+    const root = normalizeForContainment(rootPath);
+    if (cand === root) {
+        return false;
+    }
+    const prefix = root.endsWith(path.sep) ? root : `${root}${path.sep}`;
+    return cand.startsWith(prefix);
 }
 
 function resolveSegmentsSafely(dataRoot, segments) {
-    const dataRootReal = fs.realpathSync(dataRoot);
-    const rootPrefix = getRootPrefix(dataRootReal);
+    const dataRootReal = realpathSyncNative(dataRoot);
 
     let current = dataRootReal;
     for (let i = 0; i < segments.length; i += 1) {
@@ -364,8 +391,8 @@ function resolveSegmentsSafely(dataRoot, segments) {
         if (i < segments.length - 1 && !stat.isDirectory()) {
             throw new Error('Parent path component is not a directory');
         }
-        const realNext = fs.realpathSync(next);
-        if (realNext !== dataRootReal && !realNext.startsWith(rootPrefix)) {
+        const realNext = realpathSyncNative(next);
+        if (!isPathInsideOrEqual(realNext, dataRootReal)) {
             throw new Error('Resolved path escapes dataRoot');
         }
         current = realNext;
@@ -373,10 +400,10 @@ function resolveSegmentsSafely(dataRoot, segments) {
 
     const resolved = path.resolve(current);
     const parentDir = path.dirname(resolved);
-    if (parentDir !== dataRootReal && !parentDir.startsWith(rootPrefix)) {
+    if (!isPathInsideOrEqual(parentDir, dataRootReal)) {
         throw new Error('Target parent escapes dataRoot');
     }
-    if (!resolved.startsWith(rootPrefix)) {
+    if (!isPathStrictlyInside(resolved, dataRootReal)) {
         throw new Error('Target path escapes dataRoot');
     }
     return resolved;
@@ -937,11 +964,10 @@ export class SyncStore {
         const skipVectors = Boolean(this._state.settings.skipVectors);
         let dataRootReal;
         try {
-            dataRootReal = fs.realpathSync(this.dataRoot);
+            dataRootReal = realpathSyncNative(this.dataRoot);
         } catch {
             return this.getLibrarySummarySync();
         }
-        const rootPrefix = getRootPrefix(dataRootReal);
         let fileCount = 0;
         let totalBytes = 0;
         let chatCount = 0;
@@ -985,11 +1011,11 @@ export class SyncStore {
             }
             let realDir;
             try {
-                realDir = await fsp.realpath(absDir);
+                realDir = realpathSyncNative(absDir);
             } catch {
                 return;
             }
-            if (!realDir.startsWith(rootPrefix)) {
+            if (!isPathStrictlyInside(realDir, dataRootReal)) {
                 return;
             }
             let entries;
@@ -1547,8 +1573,7 @@ export class SyncStore {
 
     async buildManifest({ includeSecrets = false, filterDeviceSettings = false, skipVectors = false } = {}) {
         this._assertInitialized();
-        const dataRootReal = fs.realpathSync(this.dataRoot);
-        const rootPrefix = getRootPrefix(dataRootReal);
+        const dataRootReal = realpathSyncNative(this.dataRoot);
         const files = {};
         const skipped = [];
         const cacheUpdates = {};
@@ -1577,7 +1602,7 @@ export class SyncStore {
             }
             let realPath;
             try {
-                realPath = await fsp.realpath(absPath);
+                realPath = realpathSyncNative(absPath);
             } catch (err) {
                 if (err && err.code === 'ENOENT') {
                     return;
@@ -1585,7 +1610,7 @@ export class SyncStore {
                 skipped.push({ path: relPath, reason: err?.code || 'realpath_error' });
                 return;
             }
-            if (!realPath.startsWith(rootPrefix)) {
+            if (!isPathStrictlyInside(realPath, dataRootReal)) {
                 skipped.push({ path: relPath, reason: 'outside_root' });
                 return;
             }
@@ -1674,7 +1699,7 @@ export class SyncStore {
             }
             let realDir;
             try {
-                realDir = await fsp.realpath(absDir);
+                realDir = realpathSyncNative(absDir);
             } catch (err) {
                 if (err && err.code === 'ENOENT') {
                     return;
@@ -1682,7 +1707,7 @@ export class SyncStore {
                 skipped.push({ path: relPrefix, reason: err?.code || 'realpath_error' });
                 return;
             }
-            if (!realDir.startsWith(rootPrefix)) {
+            if (!isPathStrictlyInside(realDir, dataRootReal)) {
                 skipped.push({ path: relPrefix, reason: 'outside_root' });
                 return;
             }
@@ -2380,11 +2405,10 @@ export class SyncStore {
             throw new Error('Invalid backup snapshotId');
         }
         const backupsReal = fs.existsSync(this.backupsDir)
-            ? fs.realpathSync(this.backupsDir)
+            ? realpathSyncNative(this.backupsDir)
             : path.resolve(this.backupsDir);
         const target = path.resolve(backupsReal, snapshotId);
-        const prefix = getRootPrefix(backupsReal);
-        if (!target.startsWith(prefix)) {
+        if (!isPathStrictlyInside(target, backupsReal)) {
             throw new Error('Backup snapshot path escapes backups directory');
         }
         return target;
