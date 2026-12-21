@@ -1195,6 +1195,15 @@ export async function syncWithPeer({
         if (batchStarted) {
             store.beginBatch();
         }
+        const syncBackup = typeof store.beginBackupSnapshot === 'function'
+            ? store.beginBackupSnapshot({
+                reason: 'sync',
+                peerId,
+                peerName: peer.deviceName || peerId,
+                strategy: effectiveStrategy || effectiveMode,
+            })
+            : null;
+        let finalizedBackupMeta = null;
 
         try {
             if (plan.pull.length > 0) {
@@ -1289,6 +1298,7 @@ export async function syncWithPeer({
                             filterDeviceSettings: effectiveFilterSettings,
                             skipVectors: effectiveSkipVectors,
                             backupExisting: Boolean(currentLocalHash) || isForceOverwrite,
+                            backupSnapshot: syncBackup,
                             deferStateFlush: true,
                             vc: writeVc,
                             updatedBy: peerId,
@@ -1514,6 +1524,7 @@ export async function syncWithPeer({
                         if (currentLocalHash && currentLocalHash === localEntry.sha256) {
                             const trashed = await store.trashFile(relPath, {
                                 includeSecrets: effectiveIncludeSecrets,
+                                backupSnapshot: syncBackup,
                                 vc: mergedVc,
                                 updatedBy: peerId,
                             });
@@ -1614,6 +1625,13 @@ export async function syncWithPeer({
             if (batchStarted && typeof store.endBatch === 'function') {
                 await store.endBatch();
             }
+            if (syncBackup && typeof store.finalizeBackupSnapshot === 'function') {
+                try {
+                    finalizedBackupMeta = await store.finalizeBackupSnapshot(syncBackup);
+                } catch {
+                    // Best-effort backup snapshot finalize
+                }
+            }
         }
 
         emit({
@@ -1652,7 +1670,7 @@ export async function syncWithPeer({
             }
         }
 
-        if (useBlobTransport && (pushed.length > 0 || pulled.length > 0)) {
+        if (pushed.length > 0 || deletedRemote.length > 0 || (useBlobTransport && pulled.length > 0)) {
             try {
                 await sendEncryptedRpc({
                     store,
@@ -1677,6 +1695,7 @@ export async function syncWithPeer({
             errors: errors.length,
             bytesTransferred,
             wireBytes,
+            backupSnapshotId: finalizedBackupMeta?.id || null,
             transport: useBlobTransport ? (useGzip ? 'blob+gzip' : 'blob') : 'rpc-json',
         };
         await store.recordSyncResult(peerId, summary, conflicts, pulled);

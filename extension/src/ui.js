@@ -197,6 +197,17 @@ function writeAckPullKey(val) {
     }
 }
 
+function isChatOnlyUpdate(paths) {
+    if (!Array.isArray(paths) || paths.length === 0 || paths.length > 20) {
+        return false;
+    }
+    return paths.every((p) => (
+        typeof p === 'string' &&
+        (p.startsWith('chats/') || p.startsWith('group chats/') || p.startsWith('conversations/')) &&
+        p.endsWith('.jsonl')
+    ));
+}
+
 function inferFirstSyncRecommendation(localSummary, remoteSummary) {
     if (!localSummary || !remoteSummary) {
         return 'ask';
@@ -211,6 +222,14 @@ function inferFirstSyncRecommendation(localSummary, remoteSummary) {
     }
     if (remoteHasChats && !localHasChats) {
         return 'seed-pull';
+    }
+    if (localHasChats && remoteHasChats) {
+        const minBytes = Math.min(localBytes, remoteBytes);
+        const maxBytes = Math.max(localBytes, remoteBytes);
+        // When closing a 3-device triangle, both devices already hold the same library: suggest Merge Both!
+        if (minBytes > 0 && maxBytes <= minBytes * 1.4) {
+            return 'merge';
+        }
     }
     if (localBytes > 25 * 1024 * 1024 && localBytes >= remoteBytes * 3) {
         return 'seed-push';
@@ -254,6 +273,10 @@ export function mountSyncPanel({ container, getContext, onPluginAvailable } = {}
         createdInvite: null,
         renaming: false,
         pendingRemoveId: null,
+        pendingRestoreId: null,
+        creatingBackup: false,
+        restoringBackup: false,
+        resolvingConflictKey: null,
         openMorePeers: new Set(),
         reseedOpenPeers: new Set(),
         busyPeers: new Set(),
@@ -425,19 +448,36 @@ export function mountSyncPanel({ container, getContext, onPluginAvailable } = {}
     peersSection.appendChild(peersList);
     mainPanel.appendChild(peersSection);
 
-    // 8. Conflicts (hidden when empty)
+    // 8. Conflicts (hidden when empty) — 1-click Keep Mine / Keep Theirs / Keep Both
     const conflictsSection = el('section', 'sbsync-card sbsync-section sbsync-hidden');
     conflictsSection.appendChild(el('div', 'sbsync-section-title', 'Conflicts'));
     conflictsSection.appendChild(
         el(
             'div',
             'sbsync-banner sbsync-banner-warn',
-            'Nothing was overwritten. Incoming copies were saved beside your originals with .sync-conflict-* names.',
+            'Nothing was overwritten. Pick which version to keep (your current file is always backed up first).',
         ),
     );
-    const conflictsList = el('ul', 'sbsync-conflicts');
+    const conflictsList = el('div', 'sbsync-list');
     conflictsSection.appendChild(conflictsList);
     mainPanel.appendChild(conflictsSection);
+
+    // 8b. Backups & Undo (collapsed <details> with live restore-point count)
+    const backupsDetails = el('details', 'sbsync-details');
+    const backupsSummaryEl = el('summary', '', 'Backups & Undo Sync');
+    backupsDetails.appendChild(backupsSummaryEl);
+    const backupsBody = el('div', 'sbsync-details-body');
+    const backupsTopRow = el('div', 'sbsync-section-header');
+    backupsTopRow.appendChild(
+        el('div', 'sbsync-muted', 'Every sync backs up changed files automatically before overwriting (up to 15 restore points).'),
+    );
+    const createBackupBtn = el('button', 'sbsync-btn sbsync-btn-sm', 'Save Backup Now');
+    createBackupBtn.type = 'button';
+    backupsTopRow.appendChild(createBackupBtn);
+    const backupsList = el('div', 'sbsync-list');
+    backupsBody.append(backupsTopRow, backupsList);
+    backupsDetails.appendChild(backupsBody);
+    mainPanel.appendChild(backupsDetails);
 
     // 9. Not on the same Wi-Fi? (ONE unified fallback — QR, Link, or Tailscale IP)
     const fallbackDetails = el('details', 'sbsync-details');
@@ -864,9 +904,17 @@ export function mountSyncPanel({ container, getContext, onPluginAvailable } = {}
         }
 
         const peer = (status.peers || []).find((item) => item.deviceId === lp.peerId);
-        const peerName = peer?.deviceName || lp.peerId || 'peer';
+        const peerName = lp.peerId === '__restore__'
+            ? 'backup restore'
+            : (peer?.deviceName || lp.peerId || 'peer');
         const count = lp.paths.length;
-        updateNoticeText.textContent = `PLEASE RESTART CLIENT AFTER SYNC! Received ${count.toLocaleString()} ${count === 1 ? 'file' : 'files'} from ${peerName} — restart SillyBunny and refresh this tab so all characters, chats, and settings load cleanly.`;
+        if (lp.peerId !== '__restore__' && isChatOnlyUpdate(lp.paths)) {
+            updateNoticeText.textContent = `Synced ${count.toLocaleString()} ${count === 1 ? 'chat' : 'chats'} from ${peerName} — refresh this tab to see the latest messages.`;
+            reloadPageBtn.textContent = 'Refresh Tab';
+        } else {
+            updateNoticeText.textContent = `PLEASE RESTART CLIENT AFTER SYNC! Updated ${count.toLocaleString()} ${count === 1 ? 'file' : 'files'} (${peerName}) — restart SillyBunny and refresh this tab so all characters, chats, and settings load cleanly.`;
+            reloadPageBtn.textContent = 'Reload Page';
+        }
         updateNotice.classList.remove('sbsync-hidden');
     }
 
@@ -1174,6 +1222,31 @@ export function mountSyncPanel({ container, getContext, onPluginAvailable } = {}
                     previewLink.addEventListener('click', () => runPreview(peer, 'seed-pull'));
                     links.append(swapLink, mergeLink, previewLink);
                     firstBox.appendChild(links);
+                } else if (rec === 'merge') {
+                    firstBox.appendChild(
+                        el(
+                            'div',
+                            'sbsync-muted',
+                            `Both ${myName} (${myTag}) and ${peerName} (${peerTag}) already have a library. Merge & Link matches identical files with zero re-downloads and keeps both in sync automatically.`,
+                        ),
+                    );
+                    const primaryBtn = el('button', 'sbsync-btn sbsync-btn-primary', 'Merge & Link Both');
+                    primaryBtn.type = 'button';
+                    primaryBtn.addEventListener('click', () => runAsyncSync(peer, 'merge', true));
+                    firstBox.appendChild(primaryBtn);
+
+                    const links = el('div', 'sbsync-link-row');
+                    const pushLink = el('button', 'sbsync-link-btn', `${myName} is Master \u2192`);
+                    pushLink.type = 'button';
+                    pushLink.addEventListener('click', () => runAsyncSync(peer, 'seed-push', true));
+                    const pullLink = el('button', 'sbsync-link-btn', `${peerName} is Master \u2190`);
+                    pullLink.type = 'button';
+                    pullLink.addEventListener('click', () => runAsyncSync(peer, 'seed-pull', true));
+                    const previewLink = el('button', 'sbsync-link-btn', 'Preview');
+                    previewLink.type = 'button';
+                    previewLink.addEventListener('click', () => runPreview(peer, 'merge'));
+                    links.append(pushLink, pullLink, previewLink);
+                    firstBox.appendChild(links);
                 } else {
                     const sizeNote = (myTag && peerTag)
                         ? `${myName}: ${myTag} · ${peerName}: ${peerTag}. `
@@ -1339,10 +1412,179 @@ export function mountSyncPanel({ container, getContext, onPluginAvailable } = {}
         }
         conflictsSection.classList.remove('sbsync-hidden');
         for (const item of conflicts.slice(-20).reverse()) {
-            const saved = item.savedPath || item.remoteSavedPath || '(preserved remotely)';
-            conflictsList.appendChild(
-                el('li', '', `${item.path} -> ${saved} (${item.reason || 'conflict'})`),
+            const box = el('div', 'sbsync-subbox');
+            const itemKey = `${item.path}|${item.savedPath || ''}`;
+            const isBusy = state.resolvingConflictKey === itemKey;
+            box.appendChild(el('div', 'sbsync-peer-name sbsync-mono', item.path || '(unknown file)'));
+            const saved = item.savedPath || item.remoteSavedPath || '';
+            const detailLine = saved
+                ? `Incoming copy: ${saved}`
+                : 'Preserved on the other device.';
+            box.appendChild(el('div', 'sbsync-muted', detailLine));
+
+            const actions = el('div', 'sbsync-row');
+            const resolve = async (resolution) => {
+                state.resolvingConflictKey = itemKey;
+                renderConflicts(state.status?.conflicts || []);
+                try {
+                    await apiFetch('POST', '/conflicts/resolve', {
+                        path: item.path,
+                        savedPath: item.savedPath || null,
+                        resolution,
+                    });
+                    appendLog(`Resolved conflict on ${item.path} (${resolution}).`, 'success');
+                    await refresh({ silent: true });
+                } catch (err) {
+                    appendLog(`Conflict resolve failed: ${err.message}`, 'error');
+                } finally {
+                    state.resolvingConflictKey = null;
+                    if (!state.destroyed) {
+                        renderConflicts(state.status?.conflicts || []);
+                    }
+                }
+            };
+
+            const keepLocalBtn = el('button', 'sbsync-btn sbsync-btn-sm', 'Keep Mine');
+            keepLocalBtn.type = 'button';
+            keepLocalBtn.disabled = isBusy;
+            keepLocalBtn.addEventListener('click', () => resolve('keep-local'));
+
+            actions.appendChild(keepLocalBtn);
+            if (item.savedPath) {
+                const keepRemoteBtn = el('button', 'sbsync-btn sbsync-btn-primary sbsync-btn-sm', 'Keep Theirs');
+                keepRemoteBtn.type = 'button';
+                keepRemoteBtn.disabled = isBusy;
+                keepRemoteBtn.addEventListener('click', () => resolve('keep-remote'));
+                actions.appendChild(keepRemoteBtn);
+            }
+            const keepBothBtn = el('button', 'sbsync-btn sbsync-btn-sm', 'Keep Both');
+            keepBothBtn.type = 'button';
+            keepBothBtn.disabled = isBusy;
+            keepBothBtn.addEventListener('click', () => resolve('keep-both'));
+            actions.appendChild(keepBothBtn);
+
+            box.appendChild(actions);
+            conflictsList.appendChild(box);
+        }
+    }
+
+    function renderBackups(backups) {
+        clearNode(backupsList);
+        const list = Array.isArray(backups) ? backups : [];
+        backupsSummaryEl.textContent = list.length > 0
+            ? `Backups & Undo Sync (${list.length} restore ${list.length === 1 ? 'point' : 'points'})`
+            : 'Backups & Undo Sync';
+
+        if (list.length === 0) {
+            backupsList.appendChild(
+                el('div', 'sbsync-muted', 'No restore points yet. One is created automatically whenever a sync overwrites or removes files, or tap Save Backup Now.'),
             );
+            return;
+        }
+
+        for (const snap of list) {
+            const row = el('div', 'sbsync-subbox');
+            const top = el('div', 'sbsync-peer-top');
+            const info = el('div', 'sbsync-nearby-text');
+
+            const titleText = snap.strategy === 'manual'
+                ? (snap.reason || 'Manual backup')
+                : (snap.strategy === 'pre-restore'
+                    ? (snap.reason || 'Before undo')
+                    : (snap.peerName ? `Before sync with ${snap.peerName}` : (snap.reason || 'Before sync')));
+            info.appendChild(el('div', 'sbsync-peer-name', titleText));
+
+            const metaBits = [];
+            if (snap.createdAt) {
+                metaBits.push(formatRelativeTime(snap.createdAt));
+            }
+            const countParts = [];
+            if (snap.overwrittenCount > 0) {
+                countParts.push(`${snap.overwrittenCount} overwritten`);
+            }
+            if (snap.deletedCount > 0) {
+                countParts.push(`${snap.deletedCount} deleted`);
+            }
+            if (snap.createdCount > 0) {
+                countParts.push(`${snap.createdCount} added`);
+            }
+            metaBits.push(countParts.length > 0 ? countParts.join(', ') : `${snap.fileCount} files`);
+            if (snap.totalBytes > 0) {
+                metaBits.push(formatBytes(snap.totalBytes));
+            }
+            info.appendChild(el('div', 'sbsync-muted', metaBits.join(' · ')));
+
+            const btnRow = el('div', 'sbsync-row');
+            const restoreBtn = el('button', 'sbsync-btn sbsync-btn-sm', 'Restore');
+            restoreBtn.type = 'button';
+            restoreBtn.disabled = state.restoringBackup;
+            restoreBtn.addEventListener('click', () => {
+                state.pendingRestoreId = snap.id;
+                renderBackups(state.status?.backups || []);
+            });
+
+            const deleteBtn = el('button', 'sbsync-btn sbsync-btn-sm', 'Delete');
+            deleteBtn.type = 'button';
+            deleteBtn.disabled = state.restoringBackup;
+            deleteBtn.addEventListener('click', async () => {
+                deleteBtn.disabled = true;
+                try {
+                    await apiFetch('DELETE', `/backups/${encodeURIComponent(snap.id)}`, {});
+                    appendLog(`Deleted backup ${snap.id}.`, 'warn');
+                    await refresh({ silent: true });
+                } catch (err) {
+                    appendLog(`Delete backup failed: ${err.message}`, 'error');
+                    deleteBtn.disabled = false;
+                }
+            });
+            btnRow.append(restoreBtn, deleteBtn);
+            top.append(info, btnRow);
+            row.appendChild(top);
+
+            if (state.pendingRestoreId === snap.id) {
+                const confirmBox = el('div', 'sbsync-confirm');
+                confirmBox.appendChild(
+                    el(
+                        'span',
+                        '',
+                        'Undo to this restore point? Current files are backed up first, Auto-Sync will pause, and you should restart SillyBunny after.',
+                    ),
+                );
+                const confirmBtn = el('button', 'sbsync-btn sbsync-btn-primary sbsync-btn-sm', 'Confirm Restore');
+                confirmBtn.type = 'button';
+                confirmBtn.disabled = state.restoringBackup;
+                confirmBtn.addEventListener('click', async () => {
+                    state.restoringBackup = true;
+                    state.pendingRestoreId = null;
+                    renderBackups(state.status?.backups || []);
+                    try {
+                        const res = await apiFetch('POST', '/backups/restore', { snapshotId: snap.id });
+                        const totalTouched = (res.restoredFiles?.length || 0) + (res.removedCreatedFiles?.length || 0);
+                        appendLog(
+                            `Restored ${totalTouched} files from "${titleText}". Auto-Sync paused — please restart SillyBunny.`,
+                            'success',
+                        );
+                        await refresh({ silent: true });
+                    } catch (err) {
+                        appendLog(`Restore failed: ${err.message}`, 'error');
+                    } finally {
+                        state.restoringBackup = false;
+                        if (!state.destroyed) {
+                            renderBackups(state.status?.backups || []);
+                        }
+                    }
+                });
+                const cancelBtn = el('button', 'sbsync-btn sbsync-btn-sm', 'Cancel');
+                cancelBtn.type = 'button';
+                cancelBtn.addEventListener('click', () => {
+                    state.pendingRestoreId = null;
+                    renderBackups(state.status?.backups || []);
+                });
+                confirmBox.append(confirmBtn, cancelBtn);
+                row.appendChild(confirmBox);
+            }
+
+            backupsList.appendChild(row);
         }
     }
 
@@ -1458,6 +1700,7 @@ export function mountSyncPanel({ container, getContext, onPluginAvailable } = {}
         renderNearbyPeers(status);
         renderPeers(status);
         renderConflicts(status.conflicts || []);
+        renderBackups(status.backups || []);
         scheduleNextPoll(status);
     }
 
@@ -1703,6 +1946,28 @@ export function mountSyncPanel({ container, getContext, onPluginAvailable } = {}
     });
 
     retryBtn.addEventListener('click', () => refresh());
+    createBackupBtn.addEventListener('click', async () => {
+        if (state.creatingBackup) {
+            return;
+        }
+        state.creatingBackup = true;
+        createBackupBtn.disabled = true;
+        createBackupBtn.textContent = 'Saving...';
+        try {
+            const res = await apiFetch('POST', '/backups/create', { label: 'Manual backup' });
+            const count = res.backup?.fileCount || 0;
+            appendLog(`Saved manual backup (${count.toLocaleString()} files).`, 'success');
+            await refresh({ silent: true });
+        } catch (err) {
+            appendLog(`Backup failed: ${err.message}`, 'error');
+        } finally {
+            state.creatingBackup = false;
+            if (!state.destroyed) {
+                createBackupBtn.disabled = false;
+                createBackupBtn.textContent = 'Save Backup Now';
+            }
+        }
+    });
     reloadPageBtn.addEventListener('click', () => globalThis.location?.reload());
     dismissNoticeBtn.addEventListener('click', () => {
         if (state.latestPullKey) {

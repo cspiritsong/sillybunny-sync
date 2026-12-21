@@ -253,8 +253,27 @@ export class PeerServer {
         this.pendingPairRequests = new Map();
         this._pairRequestTimestamps = [];
         this._incomingPushedPaths = new Map();
+        this._incomingSnapshots = new Map();
         this.nonceCache = createNonceCache(MAX_NONCE_CACHE, RPC_MAX_SKEW_MS * 2);
         this._mutationChain = Promise.resolve();
+    }
+
+    _getOrBeginIncomingSnapshot(remoteDeviceId, strategy = 'incoming') {
+        if (typeof this.store.beginBackupSnapshot !== 'function') {
+            return null;
+        }
+        let snap = this._incomingSnapshots.get(remoteDeviceId);
+        if (!snap || snap.finalized) {
+            const peer = this.store.getPeer(remoteDeviceId);
+            snap = this.store.beginBackupSnapshot({
+                reason: 'sync',
+                peerId: remoteDeviceId,
+                peerName: peer?.deviceName || remoteDeviceId,
+                strategy,
+            });
+            this._incomingSnapshots.set(remoteDeviceId, snap);
+        }
+        return snap;
     }
 
     _recordIncomingPushPath(remoteDeviceId, relPath) {
@@ -269,6 +288,18 @@ export class PeerServer {
     }
 
     async _flushIncomingPushHistory(remoteDeviceId) {
+        const snap = this._incomingSnapshots.get(remoteDeviceId);
+        let backupMeta = null;
+        if (snap) {
+            this._incomingSnapshots.delete(remoteDeviceId);
+            if (typeof this.store.finalizeBackupSnapshot === 'function') {
+                try {
+                    backupMeta = await this.store.finalizeBackupSnapshot(snap);
+                } catch {
+                    // Best-effort snapshot finalize
+                }
+            }
+        }
         const bucket = this._incomingPushedPaths.get(remoteDeviceId);
         if (!bucket || bucket.size === 0) {
             return;
@@ -286,6 +317,7 @@ export class PeerServer {
                     conflicts: 0,
                     unchanged: 0,
                     errors: 0,
+                    backupSnapshotId: backupMeta?.id || null,
                 },
                 [],
                 receivedPaths,
@@ -1238,6 +1270,7 @@ export class PeerServer {
                 finalVc = incrementVC(finalVc, remoteDeviceId);
             }
             let saved;
+            const incomingSnap = this._getOrBeginIncomingSnapshot(remoteDeviceId, forceOverwrite ? 'seed-push' : 'incoming');
             try {
                 saved = await this.store.writeFileAtomic(relPath, buf, {
                     expectedSha256: expectedSha,
@@ -1246,6 +1279,7 @@ export class PeerServer {
                     filterDeviceSettings: effectiveFilterSettings,
                     skipVectors: effectiveSkipVectors,
                     backupExisting: Boolean(currentHash) || forceOverwrite,
+                    backupSnapshot: incomingSnap,
                     deferStateFlush,
                     vc: finalVc,
                     updatedBy: remoteDeviceId,
@@ -1641,11 +1675,16 @@ export class PeerServer {
                 }
 
                 const mergedVc = mergeVC(currentEntry.vc, incomingVc);
+                const incomingSnap = this._getOrBeginIncomingSnapshot(remoteDeviceId, 'incoming-delete');
                 const trashed = await this.store.trashFile(payload.path, {
                     includeSecrets: effectiveIncludeSecrets,
+                    backupSnapshot: incomingSnap,
                     vc: mergedVc,
                     updatedBy: remoteDeviceId,
                 });
+                if (trashed) {
+                    this._recordIncomingPushPath(remoteDeviceId, payload.path);
+                }
                 return {
                     statusCode: 200,
                     body: {

@@ -113,7 +113,20 @@ function showReloadBanner(st, status, key) {
     const bar = el('div', 'sbsync-update-banner sbsync-mini-banner');
     bar.setAttribute('role', 'status');
     const actions = el('div', 'sbsync-row');
-    const reloadBtn = Object.assign(el('button', 'sbsync-btn sbsync-btn-primary', 'Reload Page'), { type: 'button' });
+    const isChatOnly = lp.peerId !== '__restore__'
+        && lp.paths.length <= 20
+        && lp.paths.every((p) => (
+            typeof p === 'string' &&
+            (p.startsWith('chats/') || p.startsWith('group chats/') || p.startsWith('conversations/')) &&
+            p.endsWith('.jsonl')
+        ));
+    const sourceLabel = lp.peerId === '__restore__'
+        ? 'backup restore'
+        : (peer?.deviceName || lp.peerId || 'peer');
+    const reloadBtn = Object.assign(
+        el('button', 'sbsync-btn sbsync-btn-primary', isChatOnly ? 'Refresh Tab' : 'Reload Page'),
+        { type: 'button' },
+    );
     reloadBtn.addEventListener('click', () => globalThis.location?.reload());
     const dismissBtn = Object.assign(el('button', 'sbsync-btn', 'Dismiss'), { type: 'button' });
     dismissBtn.addEventListener('click', () => {
@@ -127,7 +140,9 @@ function showReloadBanner(st, status, key) {
         el(
             'span',
             'sbsync-restart-text',
-            `PLEASE RESTART CLIENT AFTER SYNC! Received ${lp.paths.length.toLocaleString()} ${lp.paths.length === 1 ? 'file' : 'files'} from ${peer?.deviceName || lp.peerId || 'peer'} — restart SillyBunny so all changes load cleanly.`,
+            isChatOnly
+                ? `Synced ${lp.paths.length.toLocaleString()} ${lp.paths.length === 1 ? 'chat' : 'chats'} from ${sourceLabel} — refresh this tab to see the latest messages.`
+                : `PLEASE RESTART CLIENT AFTER SYNC! Updated ${lp.paths.length.toLocaleString()} ${lp.paths.length === 1 ? 'file' : 'files'} (${sourceLabel}) — restart SillyBunny so all changes load cleanly.`,
         ),
         actions,
     );

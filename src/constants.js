@@ -21,6 +21,10 @@ export const DEFAULT_TRANSFER_CONCURRENCY = 4;
 export const BATCH_FLUSH_COUNT = 50;
 export const BATCH_FLUSH_INTERVAL_MS = 2_000;
 export const GZIP_MIN_BYTES = 1024;
+export const MAX_BACKUP_SNAPSHOTS = 15;
+export const MIN_BACKUP_KEEP = 3;
+export const MAX_BACKUP_TOTAL_BYTES = 500 * 1024 * 1024;
+export const WINDOWS_FS_RETRY_DELAYS_MS = Object.freeze([0, 50, 125, 250]);
 
 export const DEVICE_LOCAL_TOP_SETTINGS_KEYS = Object.freeze(new Set([
     'active_character',

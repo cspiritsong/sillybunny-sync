@@ -301,8 +301,15 @@ function mapUnexpectedError(err) {
     if (msg === 'Unknown peer') {
         return { status: 404, body: { error: 'Peer not found' } };
     }
-    if (msg === 'Pair request not found or expired') {
+    if (msg === 'Pair request not found or expired' || msg === 'Backup snapshot not found') {
         return { status: 404, body: { error: msg } };
+    }
+    if (
+        msg.startsWith('Conflict copy must be') ||
+        msg.startsWith('savedPath is required') ||
+        msg.startsWith('Backup snapshot path')
+    ) {
+        return { status: 400, body: { error: msg } };
     }
     if (msg.startsWith('Too many')) {
         return { status: 429, body: { error: msg } };
@@ -697,6 +704,7 @@ export function createLocalApiHandler({
                         outgoingPairRequests: serializedOutgoing,
                         syncJobs,
                         conflicts: store.getConflicts(),
+                        backups: typeof store.listBackups === 'function' ? await store.listBackups() : [],
                         lastSync,
                         lastPulledPaths: computeLastPulledPaths(lastSync),
                     },
@@ -1431,6 +1439,87 @@ export function createLocalApiHandler({
                         ok: true,
                         settings: updated,
                     },
+                };
+            }
+
+            if (subPath === '/backups/create') {
+                if (method !== 'POST') {
+                    return { status: 405, body: { error: 'Method not allowed' } };
+                }
+                const body = rawBody === undefined || rawBody === null ? {} : rawBody;
+                if (!isPlainObject(body)) {
+                    throw new ApiError(400, 'Request body must be a JSON object');
+                }
+                let label = 'Manual backup';
+                if (body.label !== undefined && body.label !== null) {
+                    if (typeof body.label !== 'string' || body.label.length > 64 || CONTROL_CHARS_RE.test(body.label)) {
+                        throw new ApiError(400, 'Invalid backup label');
+                    }
+                    if (body.label.trim()) {
+                        label = body.label.trim();
+                    }
+                }
+                const includeVectors = Boolean(body.includeVectors);
+                const backup = await store.createManualBackupSnapshot({ label, includeVectors });
+                return {
+                    status: 200,
+                    body: {
+                        ok: true,
+                        backup,
+                    },
+                };
+            }
+
+            if (subPath === '/backups/restore') {
+                if (method !== 'POST') {
+                    return { status: 405, body: { error: 'Method not allowed' } };
+                }
+                if (!isPlainObject(rawBody) || typeof rawBody.snapshotId !== 'string' || !rawBody.snapshotId.trim()) {
+                    throw new ApiError(400, 'snapshotId is required');
+                }
+                const restored = await store.restoreBackup(rawBody.snapshotId.trim());
+                return {
+                    status: 200,
+                    body: restored,
+                };
+            }
+
+            const backupDeleteMatch = /^\/backups\/([^/]+)$/.exec(subPath);
+            if (backupDeleteMatch) {
+                if (method !== 'DELETE') {
+                    return { status: 405, body: { error: 'Method not allowed' } };
+                }
+                let decodedId;
+                try {
+                    decodedId = decodeURIComponent(backupDeleteMatch[1]);
+                } catch {
+                    throw new ApiError(400, 'Invalid snapshotId');
+                }
+                const deleted = await store.deleteBackup(decodedId);
+                if (!deleted) {
+                    return { status: 404, body: { error: 'Backup snapshot not found' } };
+                }
+                return {
+                    status: 200,
+                    body: { ok: true, deleted: true, snapshotId: decodedId },
+                };
+            }
+
+            if (subPath === '/conflicts/resolve') {
+                if (method !== 'POST') {
+                    return { status: 405, body: { error: 'Method not allowed' } };
+                }
+                if (!isPlainObject(rawBody)) {
+                    throw new ApiError(400, 'Request body must be a JSON object');
+                }
+                const result = await store.resolveConflict({
+                    conflictPath: rawBody.path,
+                    savedPath: rawBody.savedPath ?? null,
+                    resolution: rawBody.resolution,
+                });
+                return {
+                    status: 200,
+                    body: result,
                 };
             }
 

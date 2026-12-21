@@ -13,6 +13,10 @@ import {
     EXCLUDED_FILE_PATTERNS,
     BATCH_FLUSH_COUNT,
     BATCH_FLUSH_INTERVAL_MS,
+    MAX_BACKUP_SNAPSHOTS,
+    MIN_BACKUP_KEEP,
+    MAX_BACKUP_TOTAL_BYTES,
+    WINDOWS_FS_RETRY_DELAYS_MS,
 } from './constants.js';
 import {
     generateIdentity,
@@ -47,6 +51,28 @@ const MAX_PULLED_PATHS_HISTORY = 500;
 const MIN_AUTO_SYNC_INTERVAL_MS = 100;
 const MAX_AUTO_SYNC_INTERVAL_MS = 24 * 60 * 60 * 1000;
 const SUMMARY_CACHE_TTL_MS = 15_000;
+const SNAPSHOT_ID_RE = /^[0-9A-Za-z_-]{4,96}$/;
+const TRANSIENT_FS_ERROR_CODES = new Set(['EPERM', 'EBUSY', 'EACCES']);
+
+export async function retryTransientFsOp(fn, delaysMs = WINDOWS_FS_RETRY_DELAYS_MS) {
+    const schedule = Array.isArray(delaysMs) && delaysMs.length > 0 ? delaysMs : [0];
+    let lastErr = null;
+    for (let attempt = 0; attempt < schedule.length; attempt += 1) {
+        const delay = schedule[attempt];
+        if (delay > 0) {
+            await new Promise((resolve) => setTimeout(resolve, delay));
+        }
+        try {
+            return await fn(attempt);
+        } catch (err) {
+            lastErr = err;
+            if (!err || !TRANSIENT_FS_ERROR_CODES.has(err.code) || attempt === schedule.length - 1) {
+                throw err;
+            }
+        }
+    }
+    throw lastErr;
+}
 
 export const PEER_MODES = ['two-way', 'send-only', 'receive-only'];
 const PEER_MODES_SET = new Set(PEER_MODES);
@@ -495,7 +521,7 @@ async function writeBufferAtomicToPath(
             }
         }
 
-        await fsp.rename(tmpPath, targetAbsPath);
+        await retryTransientFsOp(() => fsp.rename(tmpPath, targetAbsPath));
         renamed = true;
 
         if (typeof mtimeMs === 'number' && Number.isFinite(mtimeMs) && mtimeMs > 0) {
@@ -511,7 +537,7 @@ async function writeBufferAtomicToPath(
             await fh.close().catch(() => {});
         }
         if (!renamed) {
-            await fsp.unlink(tmpPath).catch(() => {});
+            await retryTransientFsOp(() => fsp.unlink(tmpPath)).catch(() => {});
         }
     }
 }
@@ -570,6 +596,7 @@ export class SyncStore {
         this.dataRoot = path.resolve(dataRoot);
         this.stateDir = path.join(this.dataRoot, STATE_DIR_NAME);
         this.trashDir = path.join(this.stateDir, 'trash');
+        this.backupsDir = path.join(this.stateDir, 'backups');
         this.identityPath = path.join(this.stateDir, 'identity.json');
         this.peersPath = path.join(this.stateDir, 'peers.json');
         this.statePath = path.join(this.stateDir, 'state.json');
@@ -1946,6 +1973,7 @@ export class SyncStore {
             filterDeviceSettings = false,
             skipVectors = false,
             backupExisting = false,
+            backupSnapshot = null,
             deferStateFlush = false,
             vc,
             updatedBy,
@@ -1989,9 +2017,14 @@ export class SyncStore {
             if (!existingStat.isFile()) {
                 throw new Error('Refusing to overwrite non-regular file');
             }
+            if (backupSnapshot) {
+                await this._recordSnapshotFile(backupSnapshot, absPath, relPath, 'overwritten');
+            }
             if (backupExisting) {
                 await this._copyToTrash(absPath, relPath);
             }
+        } else if (backupSnapshot) {
+            this._recordSnapshotCreated(backupSnapshot, relPath);
         }
 
         const useSettingsMerge = relPath === 'settings.json' && Boolean(filterDeviceSettings);
@@ -2127,7 +2160,7 @@ export class SyncStore {
         return conflictSegments.join('/');
     }
 
-    async trashFile(relPath, { includeSecrets = false, vc, updatedBy } = {}) {
+    async trashFile(relPath, { includeSecrets = false, backupSnapshot = null, vc, updatedBy } = {}) {
         this._assertInitialized();
         const absPath = resolveSafePath(this.dataRoot, relPath, { includeSecrets });
         let lst;
@@ -2146,8 +2179,11 @@ export class SyncStore {
             throw new Error('Refusing to trash non-regular file');
         }
 
+        if (backupSnapshot) {
+            await this._recordSnapshotFile(backupSnapshot, absPath, relPath, 'deleted');
+        }
         const trashDest = await this._copyToTrash(absPath, relPath);
-        await fsp.unlink(absPath);
+        await retryTransientFsOp(() => fsp.unlink(absPath));
 
         await this.withLock(async () => {
             if (hasOwn(this._hashCache, relPath)) {
@@ -2176,5 +2212,505 @@ export class SyncStore {
         });
 
         return trashDest;
+    }
+
+    beginBackupSnapshot({ reason = 'sync', peerId = '', peerName = '', strategy = '' } = {}) {
+        this._assertInitialized();
+        const stamp = formatCompactTimestamp(new Date());
+        const suffix = crypto.randomBytes(3).toString('hex');
+        const safeReason = cleanLabel(reason, 24).toLowerCase().replace(/[^a-z0-9]+/g, '-') || 'sync';
+        const id = `${stamp}-${safeReason}-${suffix}`;
+        const dir = path.join(this.backupsDir, id);
+        return {
+            id,
+            dir,
+            filesDir: path.join(dir, 'files'),
+            metaPath: path.join(dir, 'meta.json'),
+            createdAt: new Date().toISOString(),
+            reason: cleanLabel(reason, 64) || 'sync',
+            peerId: cleanLabel(peerId, 64),
+            peerName: cleanLabel(peerName, 64),
+            strategy: cleanLabel(strategy, 32),
+            overwritten: new Set(),
+            deleted: new Set(),
+            created: new Set(),
+            copiedPaths: new Set(),
+            totalBytes: 0,
+            touchedSecrets: false,
+            finalized: false,
+        };
+    }
+
+    _recordSnapshotCreated(snapshot, relPath) {
+        if (!snapshot || snapshot.finalized || typeof relPath !== 'string' || !relPath) {
+            return;
+        }
+        if (!snapshot.overwritten.has(relPath) && !snapshot.deleted.has(relPath)) {
+            snapshot.created.add(relPath);
+        }
+    }
+
+    async _recordSnapshotFile(snapshot, absPath, relPath, bucketName = 'overwritten') {
+        if (!snapshot || snapshot.finalized || typeof relPath !== 'string' || !relPath) {
+            return;
+        }
+        if (snapshot.copiedPaths.has(relPath)) {
+            return;
+        }
+        let lst;
+        try {
+            lst = await fsp.lstat(absPath);
+        } catch {
+            return;
+        }
+        if (lst.isSymbolicLink() || !lst.isFile()) {
+            return;
+        }
+        const dest = path.join(snapshot.filesDir, ...relPath.split('/'));
+        await fsp.mkdir(path.dirname(dest), { recursive: true, mode: 0o700 });
+        await fsp.copyFile(absPath, dest);
+        if (OPT_IN_FILES_SET.has(relPath)) {
+            snapshot.touchedSecrets = true;
+            try {
+                await fsp.chmod(dest, 0o600);
+            } catch {
+                // Best-effort mode on non-POSIX filesystems
+            }
+        }
+        snapshot.copiedPaths.add(relPath);
+        snapshot.totalBytes += lst.size;
+        if (bucketName === 'deleted') {
+            snapshot.deleted.add(relPath);
+        } else {
+            snapshot.overwritten.add(relPath);
+        }
+        snapshot.created.delete(relPath);
+    }
+
+    async finalizeBackupSnapshot(snapshot, { prune = true } = {}) {
+        this._assertInitialized();
+        if (!snapshot || snapshot.finalized) {
+            return null;
+        }
+        snapshot.finalized = true;
+        const overwritten = Array.from(snapshot.overwritten).sort();
+        const deleted = Array.from(snapshot.deleted).sort();
+        const created = Array.from(snapshot.created).sort();
+        const fileCount = overwritten.length + deleted.length + created.length;
+        if (fileCount === 0) {
+            return null;
+        }
+        await fsp.mkdir(snapshot.dir, { recursive: true, mode: 0o700 });
+        const meta = {
+            version: 1,
+            id: snapshot.id,
+            createdAt: snapshot.createdAt,
+            reason: snapshot.reason,
+            peerId: snapshot.peerId,
+            peerName: snapshot.peerName,
+            strategy: snapshot.strategy,
+            overwritten,
+            deleted,
+            created,
+            fileCount,
+            backedUpFileCount: overwritten.length + deleted.length,
+            totalBytes: snapshot.totalBytes,
+            touchedSecrets: Boolean(snapshot.touchedSecrets),
+        };
+        await this._writeJsonAtomic(snapshot.metaPath, meta, {
+            mode: snapshot.touchedSecrets ? 0o600 : 0o644,
+        });
+        if (prune) {
+            await this.pruneBackups().catch(() => {});
+        }
+        return meta;
+    }
+
+    async createManualBackupSnapshot({ label = 'Manual backup', includeVectors = false } = {}) {
+        this._assertInitialized();
+        const includeSecrets = Boolean(this._state.settings.includeSecrets);
+        const skipVectors = !includeVectors;
+        const { files } = await this.buildManifest({
+            includeSecrets,
+            filterDeviceSettings: false,
+            skipVectors,
+        });
+        const snapshot = this.beginBackupSnapshot({
+            reason: cleanLabel(label, 64) || 'Manual backup',
+            peerName: '',
+            strategy: 'manual',
+        });
+        const paths = Object.keys(files).sort();
+        for (const relPath of paths) {
+            try {
+                const absPath = resolveSafePath(this.dataRoot, relPath, { includeSecrets, skipVectors });
+                await this._recordSnapshotFile(snapshot, absPath, relPath, 'overwritten');
+            } catch {
+                // Skip unreadable or disallowed path
+            }
+        }
+        const meta = await this.finalizeBackupSnapshot(snapshot, { prune: true });
+        if (!meta) {
+            // Even on an empty install, persist an explicit empty manual checkpoint
+            await fsp.mkdir(snapshot.dir, { recursive: true, mode: 0o700 });
+            const emptyMeta = {
+                version: 1,
+                id: snapshot.id,
+                createdAt: snapshot.createdAt,
+                reason: snapshot.reason,
+                peerId: '',
+                peerName: '',
+                strategy: 'manual',
+                overwritten: [],
+                deleted: [],
+                created: [],
+                fileCount: 0,
+                backedUpFileCount: 0,
+                totalBytes: 0,
+                touchedSecrets: false,
+            };
+            await this._writeJsonAtomic(snapshot.metaPath, emptyMeta, { mode: 0o644 });
+            return emptyMeta;
+        }
+        return meta;
+    }
+
+    _resolveBackupDirSafe(snapshotId) {
+        if (typeof snapshotId !== 'string' || !SNAPSHOT_ID_RE.test(snapshotId)) {
+            throw new Error('Invalid backup snapshotId');
+        }
+        const backupsReal = fs.existsSync(this.backupsDir)
+            ? fs.realpathSync(this.backupsDir)
+            : path.resolve(this.backupsDir);
+        const target = path.resolve(backupsReal, snapshotId);
+        const prefix = getRootPrefix(backupsReal);
+        if (!target.startsWith(prefix)) {
+            throw new Error('Backup snapshot path escapes backups directory');
+        }
+        return target;
+    }
+
+    async listBackups() {
+        this._assertInitialized();
+        let entries;
+        try {
+            entries = await fsp.readdir(this.backupsDir, { withFileTypes: true });
+        } catch (err) {
+            if (err && err.code === 'ENOENT') {
+                return [];
+            }
+            throw err;
+        }
+        const results = [];
+        for (const entry of entries) {
+            if (!entry.isDirectory() || entry.isSymbolicLink() || !SNAPSHOT_ID_RE.test(entry.name)) {
+                continue;
+            }
+            const metaPath = path.join(this.backupsDir, entry.name, 'meta.json');
+            try {
+                const raw = await readJsonIfExists(metaPath);
+                if (!raw || !isPlainObject(raw)) {
+                    continue;
+                }
+                const overwritten = Array.isArray(raw.overwritten) ? raw.overwritten.filter((p) => typeof p === 'string') : [];
+                const deleted = Array.isArray(raw.deleted) ? raw.deleted.filter((p) => typeof p === 'string') : [];
+                const created = Array.isArray(raw.created) ? raw.created.filter((p) => typeof p === 'string') : [];
+                results.push({
+                    id: entry.name,
+                    createdAt: typeof raw.createdAt === 'string' ? raw.createdAt : '',
+                    reason: typeof raw.reason === 'string' ? raw.reason : 'sync',
+                    peerId: typeof raw.peerId === 'string' ? raw.peerId : '',
+                    peerName: typeof raw.peerName === 'string' ? raw.peerName : '',
+                    strategy: typeof raw.strategy === 'string' ? raw.strategy : '',
+                    overwrittenCount: overwritten.length,
+                    deletedCount: deleted.length,
+                    createdCount: created.length,
+                    fileCount: overwritten.length + deleted.length + created.length,
+                    totalBytes: typeof raw.totalBytes === 'number' && Number.isFinite(raw.totalBytes) ? raw.totalBytes : 0,
+                    samplePaths: [...overwritten, ...deleted, ...created].slice(0, 6),
+                });
+            } catch {
+                // Skip unreadable snapshot metadata
+            }
+        }
+        results.sort((left, right) => {
+            const lm = Date.parse(left.createdAt || '') || 0;
+            const rm = Date.parse(right.createdAt || '') || 0;
+            if (rm !== lm) {
+                return rm - lm;
+            }
+            return right.id.localeCompare(left.id);
+        });
+        return results;
+    }
+
+    async pruneBackups({
+        maxSnapshots = MAX_BACKUP_SNAPSHOTS,
+        maxTotalBytes = MAX_BACKUP_TOTAL_BYTES,
+        minKeep = MIN_BACKUP_KEEP,
+    } = {}) {
+        this._assertInitialized();
+        const backups = await this.listBackups();
+        if (backups.length <= minKeep) {
+            return { pruned: 0, remaining: backups.length };
+        }
+        let runningBytes = 0;
+        const toDelete = [];
+        for (let i = 0; i < backups.length; i += 1) {
+            const item = backups[i];
+            if (i < minKeep) {
+                runningBytes += item.totalBytes;
+                continue;
+            }
+            const exceedsCount = i >= maxSnapshots;
+            const exceedsBytes = (runningBytes + item.totalBytes) > maxTotalBytes;
+            if (exceedsCount || exceedsBytes) {
+                toDelete.push(item.id);
+            } else {
+                runningBytes += item.totalBytes;
+            }
+        }
+        let pruned = 0;
+        for (const id of toDelete) {
+            try {
+                const dir = this._resolveBackupDirSafe(id);
+                await fsp.rm(dir, { recursive: true, force: true });
+                pruned += 1;
+            } catch {
+                // Best-effort cleanup
+            }
+        }
+        return { pruned, remaining: backups.length - pruned };
+    }
+
+    async deleteBackup(snapshotId) {
+        this._assertInitialized();
+        const dir = this._resolveBackupDirSafe(snapshotId);
+        let lst;
+        try {
+            lst = await fsp.lstat(dir);
+        } catch (err) {
+            if (err && err.code === 'ENOENT') {
+                return false;
+            }
+            throw err;
+        }
+        if (lst.isSymbolicLink() || !lst.isDirectory()) {
+            throw new Error('Invalid backup snapshot directory');
+        }
+        await fsp.rm(dir, { recursive: true, force: true });
+        return true;
+    }
+
+    async restoreBackup(snapshotId) {
+        this._assertInitialized();
+        const dir = this._resolveBackupDirSafe(snapshotId);
+        const metaPath = path.join(dir, 'meta.json');
+        const meta = await readJsonIfExists(metaPath);
+        if (!meta || !isPlainObject(meta)) {
+            throw new Error('Backup snapshot not found');
+        }
+
+        const myId = this._identity.deviceId;
+        const filesDir = path.join(dir, 'files');
+        const toRestore = [
+            ...(Array.isArray(meta.overwritten) ? meta.overwritten : []),
+            ...(Array.isArray(meta.deleted) ? meta.deleted : []),
+        ].filter((p) => typeof p === 'string' && isAllowedRelPath(p, { includeSecrets: true }));
+        const toRemoveCreated = (Array.isArray(meta.created) ? meta.created : [])
+            .filter((p) => typeof p === 'string' && isAllowedRelPath(p, { includeSecrets: true }));
+
+        // Always create a pre-restore safety snapshot first so even Restore itself is undoable!
+        const preRestore = this.beginBackupSnapshot({
+            reason: `Before undo (${meta.peerName || meta.reason || snapshotId})`,
+            peerId: meta.peerId || '',
+            peerName: meta.peerName || '',
+            strategy: 'pre-restore',
+        });
+
+        const restoredFiles = [];
+        const removedCreatedFiles = [];
+
+        this.beginBatch();
+        try {
+            for (const relPath of toRestore) {
+                const srcAbs = path.join(filesDir, ...relPath.split('/'));
+                let srcStat;
+                try {
+                    srcStat = await fsp.lstat(srcAbs);
+                } catch (err) {
+                    if (err && err.code === 'ENOENT') {
+                        continue;
+                    }
+                    throw err;
+                }
+                if (srcStat.isSymbolicLink() || !srcStat.isFile()) {
+                    continue;
+                }
+                const { buf, mtimeMs } = await readRegularFileNoFollow(srcAbs);
+                const sha = sha256Hex(buf);
+                const prev = this.getEntry(relPath);
+                const nextVc = incrementVC(prev?.vc || {}, myId);
+                await this.writeFileAtomic(relPath, buf, {
+                    expectedSha256: sha,
+                    mtimeMs,
+                    includeSecrets: OPT_IN_FILES_SET.has(relPath),
+                    filterDeviceSettings: false,
+                    backupExisting: false,
+                    backupSnapshot: preRestore,
+                    deferStateFlush: true,
+                    vc: nextVc,
+                    updatedBy: myId,
+                });
+                restoredFiles.push(relPath);
+            }
+
+            for (const relPath of toRemoveCreated) {
+                const prev = this.getEntry(relPath);
+                const nextVc = incrementVC(prev?.vc || {}, myId);
+                const trashed = await this.trashFile(relPath, {
+                    includeSecrets: OPT_IN_FILES_SET.has(relPath),
+                    backupSnapshot: preRestore,
+                    vc: nextVc,
+                    updatedBy: myId,
+                });
+                if (trashed) {
+                    removedCreatedFiles.push(relPath);
+                }
+            }
+        } finally {
+            await this.endBatch();
+        }
+
+        const preRestoreMeta = await this.finalizeBackupSnapshot(preRestore, { prune: true });
+
+        // Pause Auto-Sync automatically so background sync never fights or re-overwrites the user's restore!
+        let autoSyncPaused = false;
+        if (this.getSettings().autoSync) {
+            await this.updateSettings({ autoSync: false });
+            autoSyncPaused = true;
+        }
+
+        const touchedPaths = [...restoredFiles, ...removedCreatedFiles];
+        if (touchedPaths.length > 0) {
+            await this.recordSyncResult(
+                '__restore__',
+                {
+                    pulled: restoredFiles.length,
+                    pushed: 0,
+                    deletedLocal: removedCreatedFiles.length,
+                    deletedRemote: 0,
+                    conflicts: 0,
+                    errors: 0,
+                    restoredFrom: snapshotId,
+                },
+                [],
+                touchedPaths,
+            );
+        }
+
+        return {
+            ok: true,
+            snapshotId,
+            preRestoreSnapshotId: preRestoreMeta?.id || null,
+            restoredFiles,
+            removedCreatedFiles,
+            autoSyncPaused,
+        };
+    }
+
+    async resolveConflict({ conflictPath, savedPath = null, resolution } = {}) {
+        this._assertInitialized();
+        if (resolution !== 'keep-local' && resolution !== 'keep-remote' && resolution !== 'keep-both') {
+            throw new Error('Invalid conflict resolution: must be keep-local, keep-remote, or keep-both');
+        }
+        if (typeof conflictPath !== 'string' || !isAllowedRelPath(conflictPath, { includeSecrets: true })) {
+            throw new Error('Invalid conflictPath');
+        }
+
+        let cleanSavedPath = null;
+        let savedAbs = null;
+        if (typeof savedPath === 'string' && savedPath.trim()) {
+            cleanSavedPath = savedPath.trim();
+            const segments = cleanSavedPath.split('/');
+            const base = segments[segments.length - 1] || '';
+            if (
+                cleanSavedPath.startsWith('/') ||
+                cleanSavedPath.includes('\\') ||
+                segments.some((s) => !isValidSegment(s)) ||
+                !base.includes('.sync-conflict-')
+            ) {
+                throw new Error('Invalid conflict savedPath');
+            }
+            const conflictDir = path.posix.dirname(conflictPath);
+            const savedDir = path.posix.dirname(cleanSavedPath);
+            if (conflictDir !== savedDir) {
+                throw new Error('Conflict copy must be in the same directory as target file');
+            }
+            savedAbs = resolveSegmentsSafely(this.dataRoot, segments);
+        }
+
+        const myId = this._identity.deviceId;
+        const safetySnapshot = this.beginBackupSnapshot({
+            reason: `Conflict resolved (${resolution})`,
+            strategy: 'conflict-resolve',
+        });
+
+        if (resolution === 'keep-remote') {
+            if (!savedAbs) {
+                throw new Error('savedPath is required for keep-remote resolution');
+            }
+            const { buf, mtimeMs } = await readRegularFileNoFollow(savedAbs);
+            const sha = sha256Hex(buf);
+            const prev = this.getEntry(conflictPath);
+            await this.writeFileAtomic(conflictPath, buf, {
+                expectedSha256: sha,
+                mtimeMs,
+                includeSecrets: OPT_IN_FILES_SET.has(conflictPath),
+                filterDeviceSettings: false,
+                backupExisting: true,
+                backupSnapshot: safetySnapshot,
+                vc: incrementVC(prev?.vc || {}, myId),
+                updatedBy: myId,
+            });
+            await retryTransientFsOp(() => fsp.unlink(savedAbs)).catch(() => {});
+        } else if (resolution === 'keep-local') {
+            if (savedAbs) {
+                await this._recordSnapshotFile(safetySnapshot, savedAbs, cleanSavedPath, 'deleted');
+                await retryTransientFsOp(() => fsp.unlink(savedAbs)).catch(() => {});
+            }
+            const prev = this.getEntry(conflictPath);
+            if (prev && !prev.deleted) {
+                await this.applyEntryMetadata(conflictPath, {
+                    sha256: prev.sha256,
+                    deleted: false,
+                    vc: incrementVC(prev.vc, myId),
+                    updatedBy: myId,
+                });
+            }
+        }
+
+        const snapshotMeta = await this.finalizeBackupSnapshot(safetySnapshot, { prune: true });
+
+        await this.withLock(async () => {
+            this._state.conflicts = this._state.conflicts.filter((item) => {
+                if (!item || item.path !== conflictPath) {
+                    return true;
+                }
+                if (cleanSavedPath && item.savedPath && item.savedPath !== cleanSavedPath) {
+                    return true;
+                }
+                return false;
+            });
+            await this._saveStateUnlocked();
+        });
+
+        return {
+            ok: true,
+            path: conflictPath,
+            resolution,
+            backupSnapshotId: snapshotMeta?.id || null,
+            remainingConflicts: this.getConflicts().length,
+        };
     }
 }

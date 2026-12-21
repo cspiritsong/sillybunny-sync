@@ -393,6 +393,15 @@ export async function init(router) {
     }, { requireAdmin: true }));
     router.post('/sync', mountRoute('POST', '/sync', { requireAdmin: true }));
     router.post('/settings', mountRoute('POST', '/settings', { requireAdmin: true }));
+    router.post('/backups/create', mountRoute('POST', '/backups/create', { requireAdmin: true }));
+    router.post('/backups/restore', mountRoute('POST', '/backups/restore', { requireAdmin: true }));
+    router.delete('/backups/:snapshotId', mountRoute('DELETE', (req) => {
+        const snapshotId = req?.params?.snapshotId;
+        return typeof snapshotId === 'string'
+            ? `/backups/${encodeURIComponent(snapshotId)}`
+            : (req?.path || '/backups/');
+    }, { requireAdmin: true }));
+    router.post('/conflicts/resolve', mountRoute('POST', '/conflicts/resolve', { requireAdmin: true }));
 
     const autostartEnv = process.env.SBSYNC_AUTOSTART;
     const shouldAutostart = autostartEnv === '1'
