@@ -1,0 +1,6 @@
+.sb-sync/
+node_modules/
+.DS_Store
+Thumbs.db
+*.tmp
+*.log

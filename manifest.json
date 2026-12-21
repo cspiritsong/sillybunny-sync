@@ -1,0 +1,20 @@
+{
+    "display_name": "SillyBunny Sync",
+    "author": "cspiritsong",
+    "version": "0.3.0",
+    "description": "Zero-cloud peer-to-peer local and tailnet sync between SillyBunny instances.",
+    "manifest_version": 3,
+    "loading_order": 145,
+    "requires": [],
+    "optional": [],
+    "dependencies": [],
+    "js": "extension/index.js",
+    "css": "extension/style.css",
+    "homePage": "https://github.com/cspiritsong/sillybunny-sync",
+    "auto_update": false,
+    "hooks": {
+        "activate": "activate",
+        "enable": "enable",
+        "disable": "disable"
+    }
+}
