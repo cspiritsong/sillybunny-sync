@@ -26,6 +26,54 @@ export const MIN_BACKUP_KEEP = 3;
 export const MAX_BACKUP_TOTAL_BYTES = 500 * 1024 * 1024;
 export const WINDOWS_FS_RETRY_DELAYS_MS = Object.freeze([0, 50, 125, 250]);
 
+export const DEFAULT_BACKUP_SCOPES = Object.freeze({
+    chats: true,
+    settings: true,
+    characters: true,
+    media: false,
+});
+
+const BACKUP_CATEGORY_BY_TOP = Object.freeze({
+    'chats': 'chats',
+    'group chats': 'chats',
+    'conversations': 'chats',
+    'characters': 'characters',
+    'User Avatars': 'characters',
+    'groups': 'characters',
+    'backgrounds': 'media',
+    'assets': 'media',
+    'vectors': 'media',
+    'settings.json': 'settings',
+    'secrets.json': 'settings',
+    'worlds': 'settings',
+    'OpenAI Settings': 'settings',
+    'KoboldAI Settings': 'settings',
+    'NovelAI Settings': 'settings',
+    'TextGen Settings': 'settings',
+    'instruct': 'settings',
+    'context': 'settings',
+    'sysprompt': 'settings',
+    'reasoning': 'settings',
+    'QuickReplies': 'settings',
+    'InChatAgents': 'settings',
+    'InChatAgentGroups': 'settings',
+    'themes': 'settings',
+    'movingUI': 'settings',
+    'user': 'settings',
+    'extensions': 'settings',
+});
+
+export function getBackupCategoryForPath(relPath) {
+    if (typeof relPath !== 'string' || !relPath) {
+        return 'settings';
+    }
+    const slash = relPath.indexOf('/');
+    const top = slash === -1 ? relPath : relPath.slice(0, slash);
+    return Object.prototype.hasOwnProperty.call(BACKUP_CATEGORY_BY_TOP, top)
+        ? BACKUP_CATEGORY_BY_TOP[top]
+        : 'settings';
+}
+
 export const DEVICE_LOCAL_TOP_SETTINGS_KEYS = Object.freeze(new Set([
     'active_character',
     'active_group',

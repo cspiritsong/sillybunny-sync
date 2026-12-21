@@ -384,6 +384,7 @@ export async function init(router) {
     }, { requireAdmin: true }));
     router.post('/peers/mode', mountRoute('POST', '/peers/mode', { requireAdmin: true }));
     router.post('/peers/remove', mountRoute('POST', '/peers/remove', { requireAdmin: true }));
+    router.post('/peers/check', mountRoute('POST', '/peers/check', { requireAdmin: false }));
     router.post('/peers/ping', mountRoute('POST', '/peers/ping', { requireAdmin: false }));
     router.delete('/peers/:peerId', mountRoute('DELETE', (req) => {
         const peerId = req?.params?.peerId;

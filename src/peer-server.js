@@ -262,6 +262,12 @@ export class PeerServer {
         if (typeof this.store.beginBackupSnapshot !== 'function') {
             return null;
         }
+        const localSettings = typeof this.store.getSettings === 'function'
+            ? this.store.getSettings()
+            : null;
+        if (localSettings && localSettings.autoBackup === false) {
+            return null;
+        }
         let snap = this._incomingSnapshots.get(remoteDeviceId);
         if (!snap || snap.finalized) {
             const peer = this.store.getPeer(remoteDeviceId);
@@ -270,6 +276,7 @@ export class PeerServer {
                 peerId: remoteDeviceId,
                 peerName: peer?.deviceName || remoteDeviceId,
                 strategy,
+                scopes: localSettings?.backupScopes || null,
             });
             this._incomingSnapshots.set(remoteDeviceId, snap);
         }

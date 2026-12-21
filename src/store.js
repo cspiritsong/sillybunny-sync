@@ -17,6 +17,8 @@ import {
     MIN_BACKUP_KEEP,
     MAX_BACKUP_TOTAL_BYTES,
     WINDOWS_FS_RETRY_DELAYS_MS,
+    DEFAULT_BACKUP_SCOPES,
+    getBackupCategoryForPath,
 } from './constants.js';
 import {
     generateIdentity,
@@ -83,6 +85,24 @@ function hasOwn(obj, key) {
 
 function isPlainObject(value) {
     return Boolean(value) && typeof value === 'object' && !Array.isArray(value);
+}
+
+function normalizeBackupScopes(raw) {
+    const src = isPlainObject(raw) ? raw : {};
+    return {
+        chats: hasOwn(src, 'chats') ? Boolean(src.chats) : DEFAULT_BACKUP_SCOPES.chats,
+        settings: hasOwn(src, 'settings') ? Boolean(src.settings) : DEFAULT_BACKUP_SCOPES.settings,
+        characters: hasOwn(src, 'characters') ? Boolean(src.characters) : DEFAULT_BACKUP_SCOPES.characters,
+        media: hasOwn(src, 'media') ? Boolean(src.media) : DEFAULT_BACKUP_SCOPES.media,
+    };
+}
+
+function shouldBackupPath(relPath, scopes) {
+    if (!scopes || !isPlainObject(scopes)) {
+        return true;
+    }
+    const cat = getBackupCategoryForPath(relPath);
+    return scopes[cat] !== false;
 }
 
 function cleanLabel(raw, maxLen = 48) {
@@ -840,7 +860,13 @@ export class SyncStore {
                 if (existingState.version !== 2) {
                     migrated = true;
                 }
-                if (!hasOwn(rawSettings, 'filterDeviceSettings') || !hasOwn(rawSettings, 'autoSync') || !hasOwn(rawSettings, 'skipVectors')) {
+                if (
+                    !hasOwn(rawSettings, 'filterDeviceSettings') ||
+                    !hasOwn(rawSettings, 'autoSync') ||
+                    !hasOwn(rawSettings, 'skipVectors') ||
+                    !hasOwn(rawSettings, 'autoBackup') ||
+                    !isPlainObject(rawSettings.backupScopes)
+                ) {
                     migrated = true;
                 }
                 this._state = {
@@ -852,6 +878,10 @@ export class SyncStore {
                             ? true
                             : Boolean(rawSettings.filterDeviceSettings),
                         skipVectors: Boolean(rawSettings.skipVectors),
+                        autoBackup: rawSettings.autoBackup === undefined
+                            ? true
+                            : Boolean(rawSettings.autoBackup),
+                        backupScopes: normalizeBackupScopes(rawSettings.backupScopes),
                         autoSync: Boolean(rawSettings.autoSync),
                         autoSyncIntervalMs: parseAutoSyncIntervalMs(rawSettings.autoSyncIntervalMs),
                         deviceName: (typeof rawSettings.deviceName === 'string' && rawSettings.deviceName.trim())
@@ -877,6 +907,8 @@ export class SyncStore {
                         propagateDeletes: false,
                         filterDeviceSettings: true,
                         skipVectors: false,
+                        autoBackup: true,
+                        backupScopes: normalizeBackupScopes(null),
                         autoSync: false,
                         autoSyncIntervalMs: DEFAULT_AUTO_SYNC_INTERVAL_MS,
                         deviceName: this._identity.deviceName,
@@ -1272,6 +1304,10 @@ export class SyncStore {
             propagateDeletes: Boolean(this._state.settings.propagateDeletes),
             filterDeviceSettings: Boolean(this._state.settings.filterDeviceSettings),
             skipVectors: Boolean(this._state.settings.skipVectors),
+            autoBackup: this._state.settings.autoBackup === undefined
+                ? true
+                : Boolean(this._state.settings.autoBackup),
+            backupScopes: normalizeBackupScopes(this._state.settings.backupScopes),
             autoSync: Boolean(this._state.settings.autoSync),
             autoSyncIntervalMs: this._state.settings.autoSyncIntervalMs,
             deviceName: this._state.settings.deviceName || this._identity.deviceName,
@@ -1309,6 +1345,28 @@ export class SyncStore {
                 }
                 this._state.settings.skipVectors = patch.skipVectors;
                 this._cachedSummaryAt = 0;
+            }
+            if (hasOwn(patch, 'autoBackup')) {
+                if (typeof patch.autoBackup !== 'boolean') {
+                    throw new TypeError('autoBackup must be a boolean');
+                }
+                this._state.settings.autoBackup = patch.autoBackup;
+            }
+            if (hasOwn(patch, 'backupScopes')) {
+                if (!isPlainObject(patch.backupScopes)) {
+                    throw new TypeError('backupScopes must be an object');
+                }
+                const currentScopes = normalizeBackupScopes(this._state.settings.backupScopes);
+                const nextScopes = { ...currentScopes };
+                for (const key of ['chats', 'settings', 'characters', 'media']) {
+                    if (hasOwn(patch.backupScopes, key)) {
+                        if (typeof patch.backupScopes[key] !== 'boolean') {
+                            throw new TypeError(`backupScopes.${key} must be a boolean`);
+                        }
+                        nextScopes[key] = patch.backupScopes[key];
+                    }
+                }
+                this._state.settings.backupScopes = nextScopes;
             }
             if (hasOwn(patch, 'autoSync')) {
                 if (typeof patch.autoSync !== 'boolean') {
@@ -2239,7 +2297,7 @@ export class SyncStore {
         return trashDest;
     }
 
-    beginBackupSnapshot({ reason = 'sync', peerId = '', peerName = '', strategy = '' } = {}) {
+    beginBackupSnapshot({ reason = 'sync', peerId = '', peerName = '', strategy = '', scopes = null } = {}) {
         this._assertInitialized();
         const stamp = formatCompactTimestamp(new Date());
         const suffix = crypto.randomBytes(3).toString('hex');
@@ -2256,6 +2314,7 @@ export class SyncStore {
             peerId: cleanLabel(peerId, 64),
             peerName: cleanLabel(peerName, 64),
             strategy: cleanLabel(strategy, 32),
+            scopes: scopes ? normalizeBackupScopes(scopes) : null,
             overwritten: new Set(),
             deleted: new Set(),
             created: new Set(),
@@ -2270,6 +2329,9 @@ export class SyncStore {
         if (!snapshot || snapshot.finalized || typeof relPath !== 'string' || !relPath) {
             return;
         }
+        if (snapshot.scopes && !shouldBackupPath(relPath, snapshot.scopes)) {
+            return;
+        }
         if (!snapshot.overwritten.has(relPath) && !snapshot.deleted.has(relPath)) {
             snapshot.created.add(relPath);
         }
@@ -2277,6 +2339,9 @@ export class SyncStore {
 
     async _recordSnapshotFile(snapshot, absPath, relPath, bucketName = 'overwritten') {
         if (!snapshot || snapshot.finalized || typeof relPath !== 'string' || !relPath) {
+            return;
+        }
+        if (snapshot.scopes && !shouldBackupPath(relPath, snapshot.scopes)) {
             return;
         }
         if (snapshot.copiedPaths.has(relPath)) {
@@ -2351,10 +2416,103 @@ export class SyncStore {
         return meta;
     }
 
-    async createManualBackupSnapshot({ label = 'Manual backup', includeVectors = false } = {}) {
+    async getBackupScopeBreakdown() {
         this._assertInitialized();
         const includeSecrets = Boolean(this._state.settings.includeSecrets);
-        const skipVectors = !includeVectors;
+        const breakdown = {
+            chats: { files: 0, bytes: 0 },
+            settings: { files: 0, bytes: 0 },
+            characters: { files: 0, bytes: 0 },
+            media: { files: 0, bytes: 0 },
+        };
+
+        let dataRootReal;
+        try {
+            dataRootReal = realpathSyncNative(this.dataRoot);
+        } catch {
+            return breakdown;
+        }
+
+        const countFile = async (absPath, relPath) => {
+            if (!isAllowedRelPath(relPath, { includeSecrets, skipVectors: false })) {
+                return;
+            }
+            let lst;
+            try {
+                lst = await fsp.lstat(absPath);
+            } catch {
+                return;
+            }
+            if (lst.isSymbolicLink() || !lst.isFile() || lst.size > MAX_FILE_BYTES) {
+                return;
+            }
+            const cat = getBackupCategoryForPath(relPath);
+            breakdown[cat].files += 1;
+            breakdown[cat].bytes += lst.size;
+        };
+
+        const walkFast = async (absDir, relPrefix) => {
+            let dirStat;
+            try {
+                dirStat = await fsp.lstat(absDir);
+            } catch {
+                return;
+            }
+            if (dirStat.isSymbolicLink() || !dirStat.isDirectory()) {
+                return;
+            }
+            let realDir;
+            try {
+                realDir = realpathSyncNative(absDir);
+            } catch {
+                return;
+            }
+            if (!isPathStrictlyInside(realDir, dataRootReal)) {
+                return;
+            }
+            let entries;
+            try {
+                entries = await fsp.readdir(realDir, { withFileTypes: true });
+            } catch {
+                return;
+            }
+            for (const entry of entries) {
+                if (EXCLUDED_DIR_NAMES.has(entry.name) || entry.isSymbolicLink()) {
+                    continue;
+                }
+                const childRel = `${relPrefix}/${entry.name}`;
+                const childAbs = path.join(realDir, entry.name);
+                if (entry.isDirectory()) {
+                    if (isValidSegment(entry.name)) {
+                        await walkFast(childAbs, childRel);
+                    }
+                } else if (entry.isFile()) {
+                    await countFile(childAbs, childRel);
+                }
+            }
+        };
+
+        const topFiles = includeSecrets ? [...SYNC_FILES, ...OPT_IN_FILES] : [...SYNC_FILES];
+        for (const f of topFiles) {
+            await countFile(path.join(dataRootReal, f), f);
+        }
+        for (const d of SYNC_DIRS) {
+            await walkFast(path.join(dataRootReal, d), d);
+        }
+
+        return breakdown;
+    }
+
+    async createManualBackupSnapshot({ label = 'Manual backup', includeVectors = false, scopes = null } = {}) {
+        this._assertInitialized();
+        const includeSecrets = Boolean(this._state.settings.includeSecrets);
+        const effectiveScopes = scopes
+            ? normalizeBackupScopes(scopes)
+            : normalizeBackupScopes({
+                ...this.getSettings().backupScopes,
+                ...(includeVectors ? { media: true } : {}),
+            });
+        const skipVectors = !effectiveScopes.media;
         const { files } = await this.buildManifest({
             includeSecrets,
             filterDeviceSettings: false,
@@ -2364,9 +2522,13 @@ export class SyncStore {
             reason: cleanLabel(label, 64) || 'Manual backup',
             peerName: '',
             strategy: 'manual',
+            scopes: effectiveScopes,
         });
         const paths = Object.keys(files).sort();
         for (const relPath of paths) {
+            if (!shouldBackupPath(relPath, effectiveScopes)) {
+                continue;
+            }
             try {
                 const absPath = resolveSafePath(this.dataRoot, relPath, { includeSecrets, skipVectors });
                 await this._recordSnapshotFile(snapshot, absPath, relPath, 'overwritten');
@@ -2376,7 +2538,6 @@ export class SyncStore {
         }
         const meta = await this.finalizeBackupSnapshot(snapshot, { prune: true });
         if (!meta) {
-            // Even on an empty install, persist an explicit empty manual checkpoint
             await fsp.mkdir(snapshot.dir, { recursive: true, mode: 0o700 });
             const emptyMeta = {
                 version: 1,
@@ -2386,6 +2547,7 @@ export class SyncStore {
                 peerId: '',
                 peerName: '',
                 strategy: 'manual',
+                scopes: effectiveScopes,
                 overwritten: [],
                 deleted: [],
                 created: [],

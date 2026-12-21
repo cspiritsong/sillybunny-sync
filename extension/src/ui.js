@@ -274,6 +274,8 @@ export function mountSyncPanel({ container, getContext, onPluginAvailable } = {}
         renaming: false,
         pendingRemoveId: null,
         pendingRestoreId: null,
+        pendingQuickUndoId: null,
+        checkingPeers: new Set(),
         creatingBackup: false,
         restoringBackup: false,
         resolvingConflictKey: null,
@@ -462,20 +464,41 @@ export function mountSyncPanel({ container, getContext, onPluginAvailable } = {}
     conflictsSection.appendChild(conflictsList);
     mainPanel.appendChild(conflictsSection);
 
-    // 8b. Backups & Undo (collapsed <details> with live restore-point count)
+    // 8b. Backups & Undo (collapsed <details> with live restore-point count + 4 scope toggles)
     const backupsDetails = el('details', 'sbsync-details');
     const backupsSummaryEl = el('summary', '', 'Backups & Undo Sync');
     backupsDetails.appendChild(backupsSummaryEl);
     const backupsBody = el('div', 'sbsync-details-body');
     const backupsTopRow = el('div', 'sbsync-section-header');
     backupsTopRow.appendChild(
-        el('div', 'sbsync-muted', 'Every sync backs up changed files automatically before overwriting (up to 15 restore points).'),
+        el('div', 'sbsync-muted', 'Choose what gets backed up (applies to both automatic pre-sync backups and manual checkpoints):'),
     );
-    const createBackupBtn = el('button', 'sbsync-btn sbsync-btn-sm', 'Save Backup Now');
+    const createBackupBtn = el('button', 'sbsync-btn sbsync-btn-primary sbsync-btn-sm', 'Save Backup Now');
     createBackupBtn.type = 'button';
     backupsTopRow.appendChild(createBackupBtn);
+
+    const backupScopeBox = el('div', 'sbsync-scope-grid');
+    function buildScopeToggle(scopeKey, labelText, defaultChecked) {
+        const label = el('label', 'sbsync-checkbox sbsync-scope-item');
+        const input = el('input');
+        input.type = 'checkbox';
+        input.checked = defaultChecked;
+        const textSpan = el('span', '', labelText);
+        const sizeSpan = el('span', 'sbsync-muted sbsync-scope-size', '');
+        label.append(input, textSpan, sizeSpan);
+        return { key: scopeKey, label, input, sizeSpan };
+    }
+    const scopeChats = buildScopeToggle('chats', 'Chats', true);
+    const scopeSettings = buildScopeToggle('settings', 'Settings & Presets', true);
+    const scopeCharacters = buildScopeToggle('characters', 'Characters', true);
+    const scopeMedia = buildScopeToggle('media', 'Heavy media & vectors', false);
+    const scopeControls = [scopeChats, scopeSettings, scopeCharacters, scopeMedia];
+    for (const sc of scopeControls) {
+        backupScopeBox.appendChild(sc.label);
+    }
+
     const backupsList = el('div', 'sbsync-list');
-    backupsBody.append(backupsTopRow, backupsList);
+    backupsBody.append(backupsTopRow, backupScopeBox, backupsList);
     backupsDetails.appendChild(backupsBody);
     mainPanel.appendChild(backupsDetails);
 
@@ -589,6 +612,11 @@ export function mountSyncPanel({ container, getContext, onPluginAvailable } = {}
         'Keeps paired devices in sync in the background (pauses during chat generation).',
         false,
     );
+    const optAutoBackup = buildToggleOption(
+        'Auto-backup changed files before syncing',
+        'On by default. Saves a compact restore point before overwriting files so you can Undo in 1 click. Turn off to save disk space.',
+        true,
+    );
     const optFilterSettings = buildToggleOption(
         'Keep screen layout local (phone vs desktop)',
         'Syncs presets and shared settings without letting phone and desktop fight over UI layout.',
@@ -612,6 +640,7 @@ export function mountSyncPanel({ container, getContext, onPluginAvailable } = {}
 
     optionsBody.append(
         optAutoSync.group,
+        optAutoBackup.group,
         optFilterSettings.group,
         optSkipVectors.group,
         optSecrets.group,
@@ -1059,14 +1088,64 @@ export function mountSyncPanel({ container, getContext, onPluginAvailable } = {}
             if (savedPct >= 10) {
                 parts.push(`${savedPct}% smaller over Wi-Fi`);
             }
+            if (s.backupSnapshotId) {
+                parts.push('backup saved just in case');
+            } else if (s.autoBackupEnabled === false && ((s.pulled || 0) > 0 || (s.deletedLocal || 0) > 0)) {
+                parts.push('auto-backup off');
+            }
             const wrap = el('div', 'sbsync-list');
-            wrap.appendChild(
-                el(
-                    'div',
-                    `sbsync-banner ${s.errors > 0 ? 'sbsync-banner-warn' : 'sbsync-banner-ok'}`,
-                    `Sync finished: ${parts.join(' · ')}`,
-                ),
+            const finishBar = el(
+                'div',
+                `sbsync-banner sbsync-restart-callout ${s.errors > 0 ? 'sbsync-banner-warn' : 'sbsync-banner-ok'}`,
             );
+            finishBar.appendChild(el('span', 'sbsync-update-text', `Sync finished: ${parts.join(' · ')}`));
+            if (s.backupSnapshotId) {
+                const quickUndoBtn = el('button', 'sbsync-btn sbsync-btn-sm', 'Undo');
+                quickUndoBtn.type = 'button';
+                quickUndoBtn.disabled = state.restoringBackup;
+                quickUndoBtn.addEventListener('click', () => {
+                    state.pendingQuickUndoId = s.backupSnapshotId;
+                    renderPeers(state.status);
+                });
+                finishBar.appendChild(quickUndoBtn);
+            }
+            wrap.appendChild(finishBar);
+
+            if (s.backupSnapshotId && state.pendingQuickUndoId === s.backupSnapshotId) {
+                const undoConfirm = el('div', 'sbsync-confirm');
+                undoConfirm.appendChild(
+                    el('span', '', 'Undo this sync? Current files are backed up first and Auto-Sync will pause.'),
+                );
+                const confirmBtn = el('button', 'sbsync-btn sbsync-btn-primary sbsync-btn-sm', 'Confirm Undo');
+                confirmBtn.type = 'button';
+                confirmBtn.disabled = state.restoringBackup;
+                confirmBtn.addEventListener('click', async () => {
+                    state.restoringBackup = true;
+                    state.pendingQuickUndoId = null;
+                    renderPeers(state.status);
+                    try {
+                        const res = await apiFetch('POST', '/backups/restore', { snapshotId: s.backupSnapshotId });
+                        const count = (res.restoredFiles?.length || 0) + (res.removedCreatedFiles?.length || 0);
+                        appendLog(`Undid sync (${count} files restored). Auto-Sync paused — please restart SillyBunny.`, 'success');
+                        await refresh({ silent: true });
+                    } catch (err) {
+                        appendLog(`Undo failed: ${err.message}`, 'error');
+                    } finally {
+                        state.restoringBackup = false;
+                        if (!state.destroyed) {
+                            renderPeers(state.status);
+                        }
+                    }
+                });
+                const cancelBtn = el('button', 'sbsync-btn sbsync-btn-sm', 'Cancel');
+                cancelBtn.type = 'button';
+                cancelBtn.addEventListener('click', () => {
+                    state.pendingQuickUndoId = null;
+                    renderPeers(state.status);
+                });
+                undoConfirm.append(confirmBtn, cancelBtn);
+                wrap.appendChild(undoConfirm);
+            }
             const changedLocal = (s.pulled || 0) > 0 || (s.deletedLocal || 0) > 0;
             const changedRemote = (s.pushed || 0) > 0 || (s.deletedRemote || 0) > 0;
             if (changedLocal || changedRemote) {
@@ -1281,6 +1360,8 @@ export function mountSyncPanel({ container, getContext, onPluginAvailable } = {}
 
                 card.appendChild(firstBox);
             } else {
+                const peerDiff = status?.peerDiffs?.[peer.deviceId] || null;
+                const isChecking = state.checkingPeers.has(peer.deviceId);
                 const modeLabel = peer.mode === 'send-only'
                     ? ' · Send Only'
                     : (peer.mode === 'receive-only' ? ' · Receive Only' : '');
@@ -1288,12 +1369,80 @@ export function mountSyncPanel({ container, getContext, onPluginAvailable } = {}
                     el('div', 'sbsync-muted', `Last synced: ${formatRelativeTime(peer.lastSync?.at)}${modeLabel}`),
                 );
 
+                // Live ahead/behind status banner ("Hey, Machine C has newer chats!")
+                let syncBtnLabel = isRunning ? 'Syncing...' : 'Sync Now';
+                if (peerDiff && !isRunning) {
+                    if (!peerDiff.reachable) {
+                        card.appendChild(el('div', 'sbsync-muted', 'Peer currently offline or unreachable.'));
+                    } else if (peerDiff.conflicts > 0 || peerDiff.aheadRemote > 0 || peerDiff.aheadLocal > 0) {
+                        const aheadParts = [];
+                        if (peerDiff.aheadRemote > 0) {
+                            const unit = peerDiff.remoteChats === peerDiff.aheadRemote
+                                ? (peerDiff.remoteChats === 1 ? 'chat' : 'chats')
+                                : (peerDiff.aheadRemote === 1 ? 'file' : 'files');
+                            aheadParts.push(`${peerDiff.aheadRemote} ${unit} newer on ${peerName}`);
+                        }
+                        if (peerDiff.aheadLocal > 0) {
+                            const unit = peerDiff.localChats === peerDiff.aheadLocal
+                                ? (peerDiff.localChats === 1 ? 'chat' : 'chats')
+                                : (peerDiff.aheadLocal === 1 ? 'file' : 'files');
+                            aheadParts.push(`${peerDiff.aheadLocal} ${unit} newer here`);
+                        }
+                        if (peerDiff.conflicts > 0) {
+                            aheadParts.push(`${peerDiff.conflicts} conflict${peerDiff.conflicts === 1 ? '' : 's'}`);
+                        }
+                        const diffBox = el(
+                            'div',
+                            `sbsync-banner ${peerDiff.conflicts > 0 ? 'sbsync-banner-warn' : 'sbsync-ahead-banner'}`,
+                        );
+                        diffBox.appendChild(el('div', 'sbsync-ahead-title', aheadParts.join(' · ')));
+                        const samples = [
+                            ...(peerDiff.sampleRemote || []).map((p) => `\u2193 ${p}`),
+                            ...(peerDiff.sampleLocal || []).map((p) => `\u2191 ${p}`),
+                        ].slice(0, 3);
+                        if (samples.length > 0) {
+                            diffBox.appendChild(el('div', 'sbsync-muted sbsync-mono', samples.join('  ·  ')));
+                        }
+                        card.appendChild(diffBox);
+
+                        if (peerDiff.aheadRemote > 0 && peerDiff.aheadLocal === 0) {
+                            syncBtnLabel = `Sync (Pull ${peerDiff.aheadRemote})`;
+                        } else if (peerDiff.aheadLocal > 0 && peerDiff.aheadRemote === 0) {
+                            syncBtnLabel = `Sync (Send ${peerDiff.aheadLocal})`;
+                        } else {
+                            syncBtnLabel = `Sync Now (${peerDiff.aheadRemote + peerDiff.aheadLocal})`;
+                        }
+                    } else {
+                        card.appendChild(el('div', 'sbsync-banner sbsync-banner-ok', 'Up to date with this device'));
+                    }
+                }
+
                 const actions = el('div', 'sbsync-row');
-                const syncBtn = el('button', 'sbsync-btn sbsync-btn-primary', isRunning ? 'Syncing...' : 'Sync Now');
+                const syncBtn = el('button', 'sbsync-btn sbsync-btn-primary', syncBtnLabel);
                 syncBtn.type = 'button';
                 syncBtn.disabled = isRunning;
                 syncBtn.addEventListener('click', () => runAsyncSync(peer, null, false));
-                actions.appendChild(syncBtn);
+
+                const checkBtn = el('button', 'sbsync-btn sbsync-btn-sm', isChecking ? 'Checking...' : 'Check');
+                checkBtn.type = 'button';
+                checkBtn.disabled = isRunning || isChecking;
+                checkBtn.addEventListener('click', async () => {
+                    state.checkingPeers.add(peer.deviceId);
+                    renderPeers(state.status);
+                    try {
+                        await apiFetch('POST', '/peers/check', { peerId: peer.deviceId });
+                        await refresh({ silent: true });
+                    } catch (err) {
+                        appendLog(`Check failed (${peerName}): ${err.message}`, 'error');
+                    } finally {
+                        state.checkingPeers.delete(peer.deviceId);
+                        if (!state.destroyed) {
+                            renderPeers(state.status);
+                        }
+                    }
+                });
+
+                actions.append(syncBtn, checkBtn);
                 card.appendChild(actions);
             }
 
@@ -1686,10 +1835,32 @@ export function mountSyncPanel({ container, getContext, onPluginAvailable } = {}
 
         if (status.settings) {
             optAutoSync.input.checked = Boolean(status.settings.autoSync);
+            optAutoBackup.input.checked = status.settings.autoBackup !== false;
             optFilterSettings.input.checked = status.settings.filterDeviceSettings !== false;
             optSkipVectors.input.checked = Boolean(status.settings.skipVectors);
             optSecrets.input.checked = Boolean(status.settings.includeSecrets);
             optDeletes.input.checked = Boolean(status.settings.propagateDeletes);
+
+            const scopes = status.settings.backupScopes || { chats: true, settings: true, characters: true, media: false };
+            const breakdown = status.backupBreakdown || null;
+            let estBytes = 0;
+            for (const sc of scopeControls) {
+                sc.input.checked = Boolean(scopes[sc.key]);
+                const info = breakdown?.[sc.key];
+                if (info) {
+                    sc.sizeSpan.textContent = info.bytes > 0 ? `(${formatBytes(info.bytes)})` : '(empty)';
+                    if (sc.input.checked) {
+                        estBytes += info.bytes;
+                    }
+                } else {
+                    sc.sizeSpan.textContent = '';
+                }
+            }
+            if (!state.creatingBackup) {
+                createBackupBtn.textContent = breakdown && estBytes > 0
+                    ? `Save Backup Now (~${formatBytes(estBytes)})`
+                    : 'Save Backup Now';
+            }
         }
 
         logFinishedJobs(status);
@@ -2082,6 +2253,17 @@ export function mountSyncPanel({ container, getContext, onPluginAvailable } = {}
     optAutoSync.input.addEventListener('change', () => {
         updateSetting({ autoSync: optAutoSync.input.checked }, `autoSync=${optAutoSync.input.checked}`);
     });
+    optAutoBackup.input.addEventListener('change', () => {
+        updateSetting({ autoBackup: optAutoBackup.input.checked }, `autoBackup=${optAutoBackup.input.checked}`);
+    });
+    for (const sc of scopeControls) {
+        sc.input.addEventListener('change', () => {
+            updateSetting(
+                { backupScopes: { [sc.key]: sc.input.checked } },
+                `backupScopes.${sc.key}=${sc.input.checked}`,
+            );
+        });
+    }
     optFilterSettings.input.addEventListener('change', () => {
         updateSetting(
             { filterDeviceSettings: optFilterSettings.input.checked },

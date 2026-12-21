@@ -14,6 +14,7 @@ import {
     pollPairRequest,
     pingPeer,
     syncWithPeer,
+    checkPeerDiffSummary,
 } from './peer-client.js';
 
 const PEER_ID_RE = /^[0-9a-zA-Z_-]{1,64}$/;
@@ -26,11 +27,16 @@ const ALLOWED_SETTINGS_KEYS = new Set([
     'propagateDeletes',
     'filterDeviceSettings',
     'skipVectors',
+    'autoBackup',
+    'backupScopes',
     'autoSync',
     'autoSyncIntervalMs',
     'deviceName',
     'randomizeName',
 ]);
+const ALLOWED_BACKUP_SCOPE_KEYS = new Set(['chats', 'settings', 'characters', 'media']);
+const PEER_DIFF_TTL_MS = 25_000;
+const BACKUP_BREAKDOWN_TTL_MS = 15_000;
 const ALLOWED_PEER_MODES = new Set(['two-way', 'send-only', 'receive-only']);
 const ALLOWED_SYNC_STRATEGIES = new Set(['auto', 'merge', 'seed-push', 'seed-pull']);
 const MIN_API_AUTO_SYNC_INTERVAL_MS = 10_000;
@@ -492,6 +498,33 @@ export function createLocalApiHandler({
 
     const outgoingPairRequests = new Map();
     const activeSyncJobs = new Map();
+    const peerDiffCache = new Map();
+    const peerDiffInFlight = new Set();
+    let cachedBackupBreakdown = null;
+    let cachedBackupBreakdownAt = 0;
+
+    function triggerBackgroundPeerDiffCheck(store, peersList) {
+        const now = Date.now();
+        for (const peer of peersList) {
+            if (!peer || !peer.deviceId || peer.initialSyncDone === false) {
+                continue;
+            }
+            const id = peer.deviceId;
+            if (activeSyncJobs.get(id)?.status === 'running' || peerDiffInFlight.has(id)) {
+                continue;
+            }
+            const cached = peerDiffCache.get(id);
+            if (cached && (now - cached.checkedAt) < PEER_DIFF_TTL_MS) {
+                continue;
+            }
+            peerDiffInFlight.add(id);
+            checkPeerDiffSummary({ store, peerId: id }).then((diff) => {
+                peerDiffCache.set(id, diff);
+            }).catch(() => {}).finally(() => {
+                peerDiffInFlight.delete(id);
+            });
+        }
+    }
 
     function stopOutgoingRecord(record) {
         if (record && record.timer) {
@@ -676,6 +709,27 @@ export function createLocalApiHandler({
                 for (const [peerId, job] of activeSyncJobs.entries()) {
                     syncJobs[peerId] = serializeSyncJob(job);
                 }
+                const peerDiffs = {};
+                for (const peer of peers) {
+                    const cached = peerDiffCache.get(peer.deviceId);
+                    if (cached) {
+                        peerDiffs[peer.deviceId] = { ...cached };
+                    }
+                }
+                triggerBackgroundPeerDiffCheck(store, peers);
+                let backupBreakdown = cachedBackupBreakdown;
+                if (
+                    typeof store.getBackupScopeBreakdown === 'function' &&
+                    (!cachedBackupBreakdown || (Date.now() - cachedBackupBreakdownAt) >= BACKUP_BREAKDOWN_TTL_MS)
+                ) {
+                    try {
+                        backupBreakdown = await store.getBackupScopeBreakdown();
+                        cachedBackupBreakdown = backupBreakdown;
+                        cachedBackupBreakdownAt = Date.now();
+                    } catch {
+                        backupBreakdown = cachedBackupBreakdown;
+                    }
+                }
 
                 return {
                     status: 200,
@@ -703,8 +757,10 @@ export function createLocalApiHandler({
                         pendingPairRequests,
                         outgoingPairRequests: serializedOutgoing,
                         syncJobs,
+                        peerDiffs,
                         conflicts: store.getConflicts(),
                         backups: typeof store.listBackups === 'function' ? await store.listBackups() : [],
+                        backupBreakdown,
                         lastSync,
                         lastPulledPaths: computeLastPulledPaths(lastSync),
                     },
@@ -1152,6 +1208,40 @@ export function createLocalApiHandler({
                 };
             }
 
+            if (subPath === '/peers/check') {
+                if (method !== 'POST') {
+                    return { status: 405, body: { error: 'Method not allowed' } };
+                }
+                const body = rawBody === undefined || rawBody === null ? {} : rawBody;
+                if (!isPlainObject(body)) {
+                    throw new ApiError(400, 'Request body must be a JSON object');
+                }
+                let targetPeers;
+                if (body.peerId !== undefined && body.peerId !== null && body.peerId !== '') {
+                    const peerId = validatePeerId(body.peerId);
+                    const found = store.getPeer(peerId);
+                    if (!found) {
+                        return { status: 404, body: { error: 'Peer not found' } };
+                    }
+                    targetPeers = [found];
+                } else {
+                    targetPeers = store.getPeers().filter((p) => p.initialSyncDone !== false);
+                }
+                const results = {};
+                await Promise.all(targetPeers.map(async (peer) => {
+                    const diff = await checkPeerDiffSummary({ store, peerId: peer.deviceId });
+                    peerDiffCache.set(peer.deviceId, diff);
+                    results[peer.deviceId] = diff;
+                }));
+                return {
+                    status: 200,
+                    body: {
+                        ok: true,
+                        peerDiffs: results,
+                    },
+                };
+            }
+
             if (subPath === '/peers/ping') {
                 if (method !== 'POST') {
                     return { status: 405, body: { error: 'Method not allowed' } };
@@ -1310,6 +1400,8 @@ export function createLocalApiHandler({
                         job.finishedAtMs = Date.now();
                         job.summary = result?.summary ? { ...result.summary } : null;
                         job.error = null;
+                        peerDiffCache.delete(peerId);
+                        cachedBackupBreakdownAt = 0;
                     }).catch((err) => {
                         job.status = 'error';
                         job.phase = 'error';
@@ -1336,6 +1428,10 @@ export function createLocalApiHandler({
                     strategy,
                     enableAutoSyncOnComplete,
                 });
+                if (!dryRun) {
+                    peerDiffCache.delete(peerId);
+                    cachedBackupBreakdownAt = 0;
+                }
                 return {
                     status: 200,
                     body: {
@@ -1386,6 +1482,28 @@ export function createLocalApiHandler({
                         throw new ApiError(400, 'skipVectors must be a boolean');
                     }
                     patch.skipVectors = rawBody.skipVectors;
+                }
+                if (Object.prototype.hasOwnProperty.call(rawBody, 'autoBackup')) {
+                    if (typeof rawBody.autoBackup !== 'boolean') {
+                        throw new ApiError(400, 'autoBackup must be a boolean');
+                    }
+                    patch.autoBackup = rawBody.autoBackup;
+                }
+                if (Object.prototype.hasOwnProperty.call(rawBody, 'backupScopes')) {
+                    if (!isPlainObject(rawBody.backupScopes)) {
+                        throw new ApiError(400, 'backupScopes must be an object');
+                    }
+                    const scopesPatch = {};
+                    for (const [scopeKey, scopeVal] of Object.entries(rawBody.backupScopes)) {
+                        if (!ALLOWED_BACKUP_SCOPE_KEYS.has(scopeKey)) {
+                            throw new ApiError(400, `Unsupported backup scope: ${scopeKey}`);
+                        }
+                        if (typeof scopeVal !== 'boolean') {
+                            throw new ApiError(400, `backupScopes.${scopeKey} must be a boolean`);
+                        }
+                        scopesPatch[scopeKey] = scopeVal;
+                    }
+                    patch.backupScopes = scopesPatch;
                 }
                 if (Object.prototype.hasOwnProperty.call(rawBody, 'autoSync')) {
                     if (typeof rawBody.autoSync !== 'boolean') {
@@ -1460,7 +1578,23 @@ export function createLocalApiHandler({
                     }
                 }
                 const includeVectors = Boolean(body.includeVectors);
-                const backup = await store.createManualBackupSnapshot({ label, includeVectors });
+                let scopes = null;
+                if (body.scopes !== undefined && body.scopes !== null) {
+                    if (!isPlainObject(body.scopes)) {
+                        throw new ApiError(400, 'scopes must be an object');
+                    }
+                    scopes = {};
+                    for (const [scopeKey, scopeVal] of Object.entries(body.scopes)) {
+                        if (!ALLOWED_BACKUP_SCOPE_KEYS.has(scopeKey)) {
+                            throw new ApiError(400, `Unsupported backup scope: ${scopeKey}`);
+                        }
+                        if (typeof scopeVal !== 'boolean') {
+                            throw new ApiError(400, `scopes.${scopeKey} must be a boolean`);
+                        }
+                        scopes[scopeKey] = scopeVal;
+                    }
+                }
+                const backup = await store.createManualBackupSnapshot({ label, includeVectors, scopes });
                 return {
                     status: 200,
                     body: {
@@ -1478,6 +1612,8 @@ export function createLocalApiHandler({
                     throw new ApiError(400, 'snapshotId is required');
                 }
                 const restored = await store.restoreBackup(rawBody.snapshotId.trim());
+                peerDiffCache.clear();
+                cachedBackupBreakdownAt = 0;
                 return {
                     status: 200,
                     body: restored,

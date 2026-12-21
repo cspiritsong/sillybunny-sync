@@ -1195,12 +1195,14 @@ export async function syncWithPeer({
         if (batchStarted) {
             store.beginBatch();
         }
-        const syncBackup = typeof store.beginBackupSnapshot === 'function'
+        const autoBackupEnabled = localSettings.autoBackup !== false;
+        const syncBackup = (autoBackupEnabled && typeof store.beginBackupSnapshot === 'function')
             ? store.beginBackupSnapshot({
                 reason: 'sync',
                 peerId,
                 peerName: peer.deviceName || peerId,
                 strategy: effectiveStrategy || effectiveMode,
+                scopes: localSettings.backupScopes,
             })
             : null;
         let finalizedBackupMeta = null;
@@ -1695,6 +1697,7 @@ export async function syncWithPeer({
             errors: errors.length,
             bytesTransferred,
             wireBytes,
+            autoBackupEnabled,
             backupSnapshotId: finalizedBackupMeta?.id || null,
             transport: useBlobTransport ? (useGzip ? 'blob+gzip' : 'blob') : 'rpc-json',
         };
@@ -1757,5 +1760,67 @@ export async function syncWithPeer({
         };
     } finally {
         activeSyncs.delete(lockKey);
+    }
+}
+
+function isChatRelPath(relPath) {
+    return typeof relPath === 'string' && (
+        relPath.startsWith('chats/') ||
+        relPath.startsWith('group chats/') ||
+        relPath.startsWith('conversations/')
+    );
+}
+
+/**
+ * Lightweight read-only encrypted diff summary against one paired peer ("who is ahead?").
+ * Never transfers file contents and never modifies disk state.
+ */
+export async function checkPeerDiffSummary({ store, peerId } = {}) {
+    if (!store) {
+        throw new Error('store is required');
+    }
+    if (typeof peerId !== 'string' || !peerId) {
+        throw new Error('peerId is required');
+    }
+    const checkedAt = Date.now();
+    try {
+        const res = await syncWithPeer({ store, peerId, dryRun: true });
+        const plan = res.plan || {};
+        const pull = Array.isArray(plan.pull) ? plan.pull : [];
+        const push = Array.isArray(plan.push) ? plan.push : [];
+        const conflicts = Array.isArray(plan.conflicts) ? plan.conflicts : [];
+        return {
+            peerId,
+            checkedAt,
+            reachable: true,
+            aheadRemote: pull.length,
+            aheadLocal: push.length,
+            conflicts: conflicts.length,
+            unchanged: typeof plan.unchanged === 'number' ? plan.unchanged : 0,
+            remoteChats: pull.filter(isChatRelPath).length,
+            localChats: push.filter(isChatRelPath).length,
+            pullBytes: typeof plan.totalPullBytes === 'number' ? plan.totalPullBytes : 0,
+            pushBytes: typeof plan.totalPushBytes === 'number' ? plan.totalPushBytes : 0,
+            sampleRemote: pull.slice(0, 3),
+            sampleLocal: push.slice(0, 3),
+            error: null,
+        };
+    } catch (err) {
+        return {
+            peerId,
+            checkedAt,
+            reachable: false,
+            aheadRemote: 0,
+            aheadLocal: 0,
+            conflicts: 0,
+            unchanged: 0,
+            remoteChats: 0,
+            localChats: 0,
+            pullBytes: 0,
+            pushBytes: 0,
+            sampleRemote: [],
+            sampleLocal: [],
+            error: typeof err?.message === 'string' ? err.message.slice(0, 140) : 'Unreachable',
+        };
     }
 }
