@@ -4,6 +4,7 @@ import path from 'node:path';
 import {
     DEFAULT_AUTO_SYNC_INTERVAL_MS,
     MAX_FILE_BYTES,
+    MAX_CHUNKED_FILE_BYTES,
     STATE_DIR_NAME,
     SYNC_DIRS,
     SYNC_FILES,
@@ -18,7 +19,9 @@ import {
     MAX_BACKUP_TOTAL_BYTES,
     WINDOWS_FS_RETRY_DELAYS_MS,
     DEFAULT_BACKUP_SCOPES,
+    DEFAULT_SYNC_SCOPES,
     getBackupCategoryForPath,
+    getSyncCategoryForPath,
 } from './constants.js';
 import {
     generateIdentity,
@@ -35,9 +38,11 @@ import {
 import {
     normalizeVC,
     incrementVC,
+    mergeVC,
     compareVC,
     isEmptyVC,
 } from './version-vector.js';
+import { extractChatTailPreview } from './chat-normalize.js';
 
 const fsp = fs.promises;
 
@@ -97,11 +102,40 @@ function normalizeBackupScopes(raw) {
     };
 }
 
+export function normalizeSyncScopes(raw) {
+    const src = isPlainObject(raw) ? raw : {};
+    return {
+        chats: hasOwn(src, 'chats') ? Boolean(src.chats) : DEFAULT_SYNC_SCOPES.chats,
+        settings: hasOwn(src, 'settings') ? Boolean(src.settings) : DEFAULT_SYNC_SCOPES.settings,
+        characters: hasOwn(src, 'characters') ? Boolean(src.characters) : DEFAULT_SYNC_SCOPES.characters,
+        media: hasOwn(src, 'media') ? Boolean(src.media) : DEFAULT_SYNC_SCOPES.media,
+    };
+}
+
+export function intersectSyncScopes(scopesA, scopesB) {
+    const a = normalizeSyncScopes(scopesA);
+    const b = normalizeSyncScopes(scopesB);
+    return {
+        chats: a.chats && b.chats,
+        settings: a.settings && b.settings,
+        characters: a.characters && b.characters,
+        media: a.media && b.media,
+    };
+}
+
 function shouldBackupPath(relPath, scopes) {
     if (!scopes || !isPlainObject(scopes)) {
         return true;
     }
     const cat = getBackupCategoryForPath(relPath);
+    return scopes[cat] !== false;
+}
+
+function shouldSyncPath(relPath, scopes) {
+    if (!scopes || !isPlainObject(scopes)) {
+        return true;
+    }
+    const cat = getSyncCategoryForPath(relPath);
     return scopes[cat] !== false;
 }
 
@@ -429,7 +463,7 @@ function resolveSegmentsSafely(dataRoot, segments) {
     return resolved;
 }
 
-export function isAllowedRelPath(relPath, { includeSecrets = false, skipVectors = false } = {}) {
+export function isAllowedRelPath(relPath, { includeSecrets = false, skipVectors = false, syncScopes = null } = {}) {
     if (typeof relPath !== 'string' || relPath.length === 0) {
         return false;
     }
@@ -464,6 +498,9 @@ export function isAllowedRelPath(relPath, { includeSecrets = false, skipVectors 
 
     const basename = segments[segments.length - 1];
     if (matchesExcludedFilePattern(basename)) {
+        return false;
+    }
+    if (syncScopes && !shouldSyncPath(relPath, syncScopes)) {
         return false;
     }
     return true;
@@ -865,7 +902,8 @@ export class SyncStore {
                     !hasOwn(rawSettings, 'autoSync') ||
                     !hasOwn(rawSettings, 'skipVectors') ||
                     !hasOwn(rawSettings, 'autoBackup') ||
-                    !isPlainObject(rawSettings.backupScopes)
+                    !isPlainObject(rawSettings.backupScopes) ||
+                    !isPlainObject(rawSettings.syncScopes)
                 ) {
                     migrated = true;
                 }
@@ -882,6 +920,7 @@ export class SyncStore {
                             ? true
                             : Boolean(rawSettings.autoBackup),
                         backupScopes: normalizeBackupScopes(rawSettings.backupScopes),
+                        syncScopes: normalizeSyncScopes(rawSettings.syncScopes),
                         autoSync: Boolean(rawSettings.autoSync),
                         autoSyncIntervalMs: parseAutoSyncIntervalMs(rawSettings.autoSyncIntervalMs),
                         deviceName: (typeof rawSettings.deviceName === 'string' && rawSettings.deviceName.trim())
@@ -909,6 +948,7 @@ export class SyncStore {
                         skipVectors: false,
                         autoBackup: true,
                         backupScopes: normalizeBackupScopes(null),
+                        syncScopes: normalizeSyncScopes(null),
                         autoSync: false,
                         autoSyncIntervalMs: DEFAULT_AUTO_SYNC_INTERVAL_MS,
                         deviceName: this._identity.deviceName,
@@ -1308,6 +1348,7 @@ export class SyncStore {
                 ? true
                 : Boolean(this._state.settings.autoBackup),
             backupScopes: normalizeBackupScopes(this._state.settings.backupScopes),
+            syncScopes: normalizeSyncScopes(this._state.settings.syncScopes),
             autoSync: Boolean(this._state.settings.autoSync),
             autoSyncIntervalMs: this._state.settings.autoSyncIntervalMs,
             deviceName: this._state.settings.deviceName || this._identity.deviceName,
@@ -1367,6 +1408,23 @@ export class SyncStore {
                     }
                 }
                 this._state.settings.backupScopes = nextScopes;
+            }
+            if (hasOwn(patch, 'syncScopes')) {
+                if (!isPlainObject(patch.syncScopes)) {
+                    throw new TypeError('syncScopes must be an object');
+                }
+                const currentSyncScopes = normalizeSyncScopes(this._state.settings.syncScopes);
+                const nextSyncScopes = { ...currentSyncScopes };
+                for (const key of ['chats', 'settings', 'characters', 'media']) {
+                    if (hasOwn(patch.syncScopes, key)) {
+                        if (typeof patch.syncScopes[key] !== 'boolean') {
+                            throw new TypeError(`syncScopes.${key} must be a boolean`);
+                        }
+                        nextSyncScopes[key] = patch.syncScopes[key];
+                    }
+                }
+                this._state.settings.syncScopes = nextSyncScopes;
+                this._cachedSummaryAt = 0;
             }
             if (hasOwn(patch, 'autoSync')) {
                 if (typeof patch.autoSync !== 'boolean') {
@@ -1629,15 +1687,24 @@ export class SyncStore {
         return this._state.conflicts.map((item) => ({ ...item }));
     }
 
-    async buildManifest({ includeSecrets = false, filterDeviceSettings = false, skipVectors = false } = {}) {
+    async buildManifest({
+        includeSecrets = false,
+        filterDeviceSettings = false,
+        skipVectors = false,
+        syncScopes = null,
+        maxFileBytes = MAX_FILE_BYTES,
+    } = {}) {
         this._assertInitialized();
+        const effectiveMaxBytes = (typeof maxFileBytes === 'number' && Number.isFinite(maxFileBytes) && maxFileBytes > 0)
+            ? Math.min(maxFileBytes, MAX_CHUNKED_FILE_BYTES)
+            : MAX_FILE_BYTES;
         const dataRootReal = realpathSyncNative(this.dataRoot);
         const files = {};
         const skipped = [];
         const cacheUpdates = {};
 
         const processFile = async (absPath, relPath) => {
-            if (!isAllowedRelPath(relPath, { includeSecrets, skipVectors })) {
+            if (!isAllowedRelPath(relPath, { includeSecrets, skipVectors, syncScopes })) {
                 return;
             }
             let lst;
@@ -1672,7 +1739,7 @@ export class SyncStore {
                 skipped.push({ path: relPath, reason: 'outside_root' });
                 return;
             }
-            if (lst.size > MAX_FILE_BYTES) {
+            if (lst.size > effectiveMaxBytes) {
                 skipped.push({ path: relPath, reason: 'oversized', size: lst.size });
                 return;
             }
@@ -1835,6 +1902,9 @@ export class SyncStore {
             if (skipVectors && HEAVY_OPTIONAL_DIRS.has(key.split('/')[0])) {
                 return false;
             }
+            if (syncScopes && !shouldSyncPath(key, syncScopes)) {
+                return false;
+            }
             return true;
         });
 
@@ -1853,18 +1923,32 @@ export class SyncStore {
         return { files, skipped };
     }
 
-    async reconcileManifest({ includeSecrets = false, filterDeviceSettings, skipVectors } = {}) {
+    async reconcileManifest({
+        includeSecrets = false,
+        filterDeviceSettings,
+        skipVectors,
+        syncScopes,
+        maxFileBytes = MAX_FILE_BYTES,
+    } = {}) {
         this._assertInitialized();
+        const effectiveMaxBytes = (typeof maxFileBytes === 'number' && Number.isFinite(maxFileBytes) && maxFileBytes > 0)
+            ? Math.min(maxFileBytes, MAX_CHUNKED_FILE_BYTES)
+            : MAX_FILE_BYTES;
         const effectiveFilter = filterDeviceSettings === undefined
             ? Boolean(this._state.settings.filterDeviceSettings)
             : Boolean(filterDeviceSettings);
         const effectiveSkipVectors = skipVectors === undefined
             ? Boolean(this._state.settings.skipVectors)
             : Boolean(skipVectors);
+        const effectiveSyncScopes = syncScopes === undefined
+            ? normalizeSyncScopes(this._state.settings.syncScopes)
+            : (syncScopes ? normalizeSyncScopes(syncScopes) : null);
         const { files, skipped } = await this.buildManifest({
             includeSecrets,
             filterDeviceSettings: effectiveFilter,
             skipVectors: effectiveSkipVectors,
+            syncScopes: effectiveSyncScopes,
+            maxFileBytes: effectiveMaxBytes,
         });
 
         const skippedSet = new Set();
@@ -1913,7 +1997,11 @@ export class SyncStore {
             }
 
             for (const [relPath, prev] of Object.entries(this._state.entries)) {
-                if (!isAllowedRelPath(relPath, { includeSecrets, skipVectors: effectiveSkipVectors })) {
+                if (!isAllowedRelPath(relPath, {
+                    includeSecrets,
+                    skipVectors: effectiveSkipVectors,
+                    syncScopes: effectiveSyncScopes,
+                })) {
                     continue;
                 }
                 if (skippedSet.has(relPath)) {
@@ -1942,7 +2030,17 @@ export class SyncStore {
 
             const scopedEntries = {};
             for (const [relPath, entry] of Object.entries(this._state.entries)) {
-                if (isAllowedRelPath(relPath, { includeSecrets, skipVectors: effectiveSkipVectors })) {
+                if (skippedSet.has(relPath)) {
+                    continue;
+                }
+                if (!entry.deleted && typeof entry.size === 'number' && entry.size > effectiveMaxBytes) {
+                    continue;
+                }
+                if (isAllowedRelPath(relPath, {
+                    includeSecrets,
+                    skipVectors: effectiveSkipVectors,
+                    syncScopes: effectiveSyncScopes,
+                })) {
                     scopedEntries[relPath] = cloneEntry(entry);
                 }
             }
@@ -1957,9 +2055,9 @@ export class SyncStore {
         });
     }
 
-    async getFileHashIfExists(relPath, { includeSecrets = false, filterDeviceSettings = false, skipVectors = false } = {}) {
+    async getFileHashIfExists(relPath, { includeSecrets = false, filterDeviceSettings = false, skipVectors = false, syncScopes = null } = {}) {
         this._assertInitialized();
-        const absPath = resolveSafePath(this.dataRoot, relPath, { includeSecrets, skipVectors });
+        const absPath = resolveSafePath(this.dataRoot, relPath, { includeSecrets, skipVectors, syncScopes });
         let lst;
         try {
             lst = await fsp.lstat(absPath);
@@ -1983,9 +2081,9 @@ export class SyncStore {
         return hashFileSha256(absPath);
     }
 
-    async readFileRawSafe(relPath, { includeSecrets = false, filterDeviceSettings = false, skipVectors = false } = {}) {
+    async readFileRawSafe(relPath, { includeSecrets = false, filterDeviceSettings = false, skipVectors = false, syncScopes = null } = {}) {
         this._assertInitialized();
-        const absPath = resolveSafePath(this.dataRoot, relPath, { includeSecrets, skipVectors });
+        const absPath = resolveSafePath(this.dataRoot, relPath, { includeSecrets, skipVectors, syncScopes });
         const lst = await fsp.lstat(absPath);
         if (lst.isSymbolicLink()) {
             throw new Error('Refusing to read symlink');
@@ -2012,11 +2110,181 @@ export class SyncStore {
         };
     }
 
-    async readFileSafe(relPath, { includeSecrets = false, filterDeviceSettings = false, skipVectors = false } = {}) {
+    async readFileChunkSafe(relPath, { offset = 0, length, includeSecrets = false, skipVectors = false, syncScopes = null } = {}) {
+        this._assertInitialized();
+        if (!Number.isSafeInteger(offset) || offset < 0) {
+            throw new RangeError('offset must be a non-negative safe integer');
+        }
+        if (!Number.isSafeInteger(length) || length <= 0 || length > MAX_FILE_BYTES) {
+            throw new RangeError('length must be a positive safe integer');
+        }
+        const absPath = resolveSafePath(this.dataRoot, relPath, { includeSecrets, skipVectors, syncScopes });
+        const openFlags = fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW || 0);
+        let fh = null;
+        try {
+            fh = await fsp.open(absPath, openFlags);
+            const st = await fh.stat();
+            if (!st.isFile()) {
+                throw new Error('Target is not a regular file');
+            }
+            if (st.size > MAX_CHUNKED_FILE_BYTES) {
+                throw new Error('File exceeds maximum chunked size');
+            }
+            if (offset > st.size) {
+                throw new RangeError('Chunk offset exceeds file size');
+            }
+            const toRead = Math.min(length, st.size - offset);
+            const chunkBuf = Buffer.allocUnsafe(toRead);
+            let filled = 0;
+            while (filled < toRead) {
+                const { bytesRead } = await fh.read(chunkBuf, filled, toRead - filled, offset + filled);
+                if (bytesRead <= 0) {
+                    break;
+                }
+                filled += bytesRead;
+            }
+            const slice = filled === toRead ? chunkBuf : chunkBuf.subarray(0, filled);
+            return {
+                chunk: slice,
+                offset,
+                totalSize: st.size,
+                mtimeMs: st.mtimeMs,
+                eof: (offset + slice.length) >= st.size,
+            };
+        } finally {
+            if (fh) {
+                await fh.close().catch(() => {});
+            }
+        }
+    }
+
+    async commitStagedFileAtomic(
+        relPath,
+        stagedTmpPath,
+        {
+            expectedSha256,
+            mtimeMs,
+            includeSecrets = false,
+            skipVectors = false,
+            syncScopes = null,
+            backupExisting = false,
+            backupSnapshot = null,
+            deferStateFlush = false,
+            vc,
+            updatedBy,
+        } = {},
+    ) {
+        this._assertInitialized();
+        if (typeof expectedSha256 !== 'string' || !SHA256_HEX_RE.test(expectedSha256)) {
+            throw new Error('Valid expectedSha256 is required');
+        }
+        const expectedLower = expectedSha256.toLowerCase();
+        const tmpStat = await fsp.lstat(stagedTmpPath);
+        if (tmpStat.isSymbolicLink() || !tmpStat.isFile()) {
+            throw new Error('Staged temp path must be a regular file');
+        }
+        if (tmpStat.size > MAX_CHUNKED_FILE_BYTES) {
+            throw new Error('Staged file exceeds maximum chunked size');
+        }
+        const actualSha256 = await hashFileSha256(stagedTmpPath);
+        if (actualSha256 !== expectedLower) {
+            throw new Error('Staged file SHA-256 does not match expectedSha256');
+        }
+
+        let absPath = resolveSafePath(this.dataRoot, relPath, { includeSecrets, skipVectors, syncScopes });
+        await fsp.mkdir(path.dirname(absPath), { recursive: true });
+        absPath = resolveSafePath(this.dataRoot, relPath, { includeSecrets, skipVectors, syncScopes });
+
+        let existingStat = null;
+        try {
+            existingStat = await fsp.lstat(absPath);
+        } catch (err) {
+            if (!err || err.code !== 'ENOENT') {
+                throw err;
+            }
+        }
+        if (existingStat) {
+            if (existingStat.isSymbolicLink()) {
+                throw new Error('Refusing to overwrite symlink');
+            }
+            if (!existingStat.isFile()) {
+                throw new Error('Refusing to overwrite non-regular file');
+            }
+            if (backupSnapshot) {
+                await this._recordSnapshotFile(backupSnapshot, absPath, relPath, 'overwritten');
+            }
+            if (backupExisting) {
+                await this._copyToTrash(absPath, relPath);
+            }
+        } else if (backupSnapshot) {
+            this._recordSnapshotCreated(backupSnapshot, relPath);
+        }
+
+        const fileMode = OPT_IN_FILES_SET.has(relPath) ? 0o600 : 0o644;
+        try {
+            await fsp.chmod(stagedTmpPath, fileMode);
+        } catch {
+            // Best-effort on non-POSIX filesystems
+        }
+        await retryTransientFsOp(() => fsp.rename(stagedTmpPath, absPath));
+        if (typeof mtimeMs === 'number' && Number.isFinite(mtimeMs) && mtimeMs > 0) {
+            const stamp = new Date(mtimeMs);
+            try {
+                await fsp.utimes(absPath, stamp, stamp);
+            } catch {
+                // Best-effort mtime preservation
+            }
+        }
+
+        const finalStat = await fsp.lstat(absPath);
+        let savedEntry = null;
+        await this.withLock(async () => {
+            this._hashCache[relPath] = {
+                size: finalStat.size,
+                mtimeMs: finalStat.mtimeMs,
+                sha256: actualSha256,
+                filtered: false,
+            };
+            this._dirtyHashCache = true;
+            const prev = hasOwn(this._state.entries, relPath)
+                ? this._state.entries[relPath]
+                : null;
+            const nextVc = vc !== undefined
+                ? normalizeVC(vc)
+                : incrementVC(prev?.vc || {}, this._identity.deviceId);
+            const actor = (typeof updatedBy === 'string' && updatedBy)
+                ? updatedBy
+                : this._identity.deviceId;
+            savedEntry = {
+                sha256: actualSha256,
+                deleted: false,
+                vc: nextVc,
+                size: finalStat.size,
+                mtimeMs: finalStat.mtimeMs,
+                updatedAt: Date.now(),
+                updatedBy: actor,
+            };
+            this._state.entries[relPath] = savedEntry;
+            this._dirtyState = true;
+            this._pendingDirtyOps += 1;
+            await this._maybeFlushUnlocked({ defer: deferStateFlush });
+        });
+
+        return {
+            relPath,
+            sha256: actualSha256,
+            size: finalStat.size,
+            mtimeMs: finalStat.mtimeMs,
+            entry: cloneEntry(savedEntry),
+        };
+    }
+
+    async readFileSafe(relPath, { includeSecrets = false, filterDeviceSettings = false, skipVectors = false, syncScopes = null } = {}) {
         const raw = await this.readFileRawSafe(relPath, {
             includeSecrets,
             filterDeviceSettings,
             skipVectors,
+            syncScopes,
         });
         return {
             sha256: raw.sha256,
@@ -2055,6 +2323,7 @@ export class SyncStore {
             includeSecrets = false,
             filterDeviceSettings = false,
             skipVectors = false,
+            syncScopes = null,
             backupExisting = false,
             backupSnapshot = null,
             deferStateFlush = false,
@@ -2081,9 +2350,9 @@ export class SyncStore {
             throw new Error('Buffer SHA-256 does not match expectedSha256');
         }
 
-        let absPath = resolveSafePath(this.dataRoot, relPath, { includeSecrets, skipVectors });
+        let absPath = resolveSafePath(this.dataRoot, relPath, { includeSecrets, skipVectors, syncScopes });
         await fsp.mkdir(path.dirname(absPath), { recursive: true });
-        absPath = resolveSafePath(this.dataRoot, relPath, { includeSecrets, skipVectors });
+        absPath = resolveSafePath(this.dataRoot, relPath, { includeSecrets, skipVectors, syncScopes });
 
         let existingStat = null;
         try {
@@ -2243,9 +2512,67 @@ export class SyncStore {
         return conflictSegments.join('/');
     }
 
-    async trashFile(relPath, { includeSecrets = false, backupSnapshot = null, vc, updatedBy } = {}) {
+    async saveConflictCopyFromTempPath(relPath, stagedTmpPath, { remoteDeviceId = 'remote', mtimeMs, includeSecrets = false } = {}) {
         this._assertInitialized();
-        const absPath = resolveSafePath(this.dataRoot, relPath, { includeSecrets });
+        if (!isAllowedRelPath(relPath, { includeSecrets })) {
+            throw new Error('Path is not allowed');
+        }
+        const tmpStat = await fsp.lstat(stagedTmpPath);
+        if (tmpStat.isSymbolicLink() || !tmpStat.isFile()) {
+            throw new Error('Staged conflict file must be a regular file');
+        }
+        if (tmpStat.size > MAX_CHUNKED_FILE_BYTES) {
+            throw new Error('Conflict copy exceeds maximum allowed size');
+        }
+
+        const segments = relPath.split('/');
+        const baseName = segments[segments.length - 1];
+        const ext = path.extname(baseName);
+        const stem = ext ? baseName.slice(0, -ext.length) : baseName;
+        const safeRemoteId = String(remoteDeviceId || 'remote')
+            .toLowerCase()
+            .replace(/[^0-9a-z]/g, '')
+            .slice(0, 8) || 'remote';
+        const stamp = formatCompactTimestamp(new Date());
+
+        let conflictName = `${stem}.sync-conflict-${safeRemoteId}-${stamp}${ext}`;
+        let conflictSegments = [...segments.slice(0, -1), conflictName];
+        let targetAbs = resolveSegmentsSafely(this.dataRoot, conflictSegments);
+
+        try {
+            await fsp.lstat(targetAbs);
+            conflictName = `${stem}.sync-conflict-${safeRemoteId}-${stamp}-${crypto.randomUUID().slice(0, 6)}${ext}`;
+            conflictSegments = [...segments.slice(0, -1), conflictName];
+            targetAbs = resolveSegmentsSafely(this.dataRoot, conflictSegments);
+        } catch (err) {
+            if (!err || err.code !== 'ENOENT') {
+                throw err;
+            }
+        }
+
+        await fsp.mkdir(path.dirname(targetAbs), { recursive: true });
+        targetAbs = resolveSegmentsSafely(this.dataRoot, conflictSegments);
+        const fileMode = OPT_IN_FILES_SET.has(relPath) ? 0o600 : 0o644;
+        try {
+            await fsp.chmod(stagedTmpPath, fileMode);
+        } catch {
+            // Best-effort mode enforcement on non-POSIX filesystems
+        }
+        await retryTransientFsOp(() => fsp.rename(stagedTmpPath, targetAbs));
+        if (typeof mtimeMs === 'number' && Number.isFinite(mtimeMs) && mtimeMs > 0) {
+            const stampDate = new Date(mtimeMs);
+            try {
+                await fsp.utimes(targetAbs, stampDate, stampDate);
+            } catch {
+                // Best-effort mtime preservation
+            }
+        }
+        return conflictSegments.join('/');
+    }
+
+    async trashFile(relPath, { includeSecrets = false, syncScopes = null, backupSnapshot = null, vc, updatedBy } = {}) {
+        this._assertInitialized();
+        const absPath = resolveSafePath(this.dataRoot, relPath, { includeSecrets, syncScopes });
         let lst;
         try {
             lst = await fsp.lstat(absPath);
@@ -2805,6 +3132,150 @@ export class SyncStore {
         };
     }
 
+    _validateConflictSavedPath(conflictPath, savedPath) {
+        if (typeof savedPath !== 'string' || !savedPath.trim()) {
+            return { cleanSavedPath: null, savedAbs: null };
+        }
+        const cleanSavedPath = savedPath.trim();
+        const segments = cleanSavedPath.split('/');
+        const base = segments[segments.length - 1] || '';
+        if (
+            cleanSavedPath.startsWith('/') ||
+            cleanSavedPath.includes('\\') ||
+            segments.some((s) => !isValidSegment(s)) ||
+            !base.includes('.sync-conflict-')
+        ) {
+            throw new Error('Invalid conflict savedPath');
+        }
+        const conflictDir = path.posix.dirname(conflictPath);
+        const savedDir = path.posix.dirname(cleanSavedPath);
+        if (conflictDir !== savedDir) {
+            throw new Error('Conflict copy must be in the same directory as target file');
+        }
+        return {
+            cleanSavedPath,
+            savedAbs: resolveSegmentsSafely(this.dataRoot, segments),
+        };
+    }
+
+    async _registerKeptGroupChat(originalRelPath, keptCopyRelPath, safetySnapshot) {
+        if (
+            !originalRelPath.startsWith('group chats/') ||
+            !originalRelPath.endsWith('.jsonl') ||
+            !keptCopyRelPath.startsWith('group chats/') ||
+            !keptCopyRelPath.endsWith('.jsonl')
+        ) {
+            return;
+        }
+        const originalChatId = path.posix.basename(originalRelPath, '.jsonl');
+        const newChatId = path.posix.basename(keptCopyRelPath, '.jsonl');
+        if (!originalChatId || !newChatId || originalChatId === newChatId) {
+            return;
+        }
+        const groupsDir = path.join(this.dataRoot, 'groups');
+        let entries;
+        try {
+            entries = await fsp.readdir(groupsDir, { withFileTypes: true });
+        } catch {
+            return;
+        }
+        const myId = this._identity.deviceId;
+        for (const entry of entries) {
+            if (!entry.isFile() || entry.isSymbolicLink() || !entry.name.endsWith('.json')) {
+                continue;
+            }
+            const groupRelPath = `groups/${entry.name}`;
+            if (!isAllowedRelPath(groupRelPath)) {
+                continue;
+            }
+            try {
+                const groupAbs = resolveSafePath(this.dataRoot, groupRelPath);
+                const { buf } = await readRegularFileNoFollow(groupAbs);
+                const parsed = JSON.parse(buf.toString('utf8'));
+                if (!isPlainObject(parsed) || !Array.isArray(parsed.chats)) {
+                    continue;
+                }
+                if (!parsed.chats.includes(originalChatId) || parsed.chats.includes(newChatId)) {
+                    continue;
+                }
+                parsed.chats.push(newChatId);
+                const updatedBuf = Buffer.from(`${JSON.stringify(parsed, null, 4)}\n`, 'utf8');
+                const prev = this.getEntry(groupRelPath);
+                await this.writeFileAtomic(groupRelPath, updatedBuf, {
+                    expectedSha256: sha256Hex(updatedBuf),
+                    backupExisting: false,
+                    backupSnapshot: safetySnapshot,
+                    vc: incrementVC(prev?.vc || {}, myId),
+                    updatedBy: myId,
+                });
+            } catch {
+                // Best-effort registration; never fail conflict resolution over a malformed group file
+            }
+        }
+    }
+
+    async previewConflict({ conflictPath, savedPath = null } = {}) {
+        this._assertInitialized();
+        if (typeof conflictPath !== 'string' || !isAllowedRelPath(conflictPath, { includeSecrets: true })) {
+            throw new Error('Invalid conflictPath');
+        }
+        const { cleanSavedPath, savedAbs } = this._validateConflictSavedPath(conflictPath, savedPath);
+        const localAbs = resolveSafePath(this.dataRoot, conflictPath, { includeSecrets: true });
+        const lower = conflictPath.toLowerCase();
+        const kind = lower.endsWith('.jsonl')
+            ? 'chat'
+            : (lower.endsWith('.json') ? 'json' : 'binary');
+
+        const inspectFile = async (absPath) => {
+            if (!absPath) {
+                return { exists: false, size: 0, mtimeMs: 0, messageCount: null, tailMessages: [], truncated: false };
+            }
+            try {
+                const lst = await fsp.lstat(absPath);
+                if (lst.isSymbolicLink() || !lst.isFile()) {
+                    return { exists: false, size: 0, mtimeMs: 0, messageCount: null, tailMessages: [], truncated: false };
+                }
+                if (kind === 'chat') {
+                    if (lst.size > 20 * 1024 * 1024) {
+                        return { exists: true, size: lst.size, mtimeMs: lst.mtimeMs, messageCount: null, tailMessages: [], truncated: true };
+                    }
+                    const { buf } = await readRegularFileNoFollow(absPath);
+                    const preview = extractChatTailPreview(buf);
+                    return {
+                        exists: true,
+                        size: lst.size,
+                        mtimeMs: lst.mtimeMs,
+                        ...preview,
+                    };
+                }
+                return {
+                    exists: true,
+                    size: lst.size,
+                    mtimeMs: lst.mtimeMs,
+                    messageCount: null,
+                    tailMessages: [],
+                    truncated: false,
+                };
+            } catch {
+                return { exists: false, size: 0, mtimeMs: 0, messageCount: null, tailMessages: [], truncated: false };
+            }
+        };
+
+        const [local, remote] = await Promise.all([
+            inspectFile(localAbs),
+            inspectFile(savedAbs),
+        ]);
+
+        return {
+            ok: true,
+            path: conflictPath,
+            savedPath: cleanSavedPath,
+            kind,
+            local,
+            remote,
+        };
+    }
+
     async resolveConflict({ conflictPath, savedPath = null, resolution } = {}) {
         this._assertInitialized();
         if (resolution !== 'keep-local' && resolution !== 'keep-remote' && resolution !== 'keep-both') {
@@ -2814,49 +3285,49 @@ export class SyncStore {
             throw new Error('Invalid conflictPath');
         }
 
-        let cleanSavedPath = null;
-        let savedAbs = null;
-        if (typeof savedPath === 'string' && savedPath.trim()) {
-            cleanSavedPath = savedPath.trim();
-            const segments = cleanSavedPath.split('/');
-            const base = segments[segments.length - 1] || '';
-            if (
-                cleanSavedPath.startsWith('/') ||
-                cleanSavedPath.includes('\\') ||
-                segments.some((s) => !isValidSegment(s)) ||
-                !base.includes('.sync-conflict-')
-            ) {
-                throw new Error('Invalid conflict savedPath');
+        const { cleanSavedPath, savedAbs } = this._validateConflictSavedPath(conflictPath, savedPath);
+
+        // Gather all known vector clocks from matching conflict records so the resolved
+        // version strictly dominates BOTH local and remote histories (no re-conflict loop!).
+        const prev = this.getEntry(conflictPath);
+        let mergedConflictVc = normalizeVC(prev?.vc || {});
+        for (const item of this._state.conflicts) {
+            if (!item || item.path !== conflictPath) {
+                continue;
             }
-            const conflictDir = path.posix.dirname(conflictPath);
-            const savedDir = path.posix.dirname(cleanSavedPath);
-            if (conflictDir !== savedDir) {
-                throw new Error('Conflict copy must be in the same directory as target file');
+            if (cleanSavedPath && item.savedPath && item.savedPath !== cleanSavedPath) {
+                continue;
             }
-            savedAbs = resolveSegmentsSafely(this.dataRoot, segments);
+            if (item.localVc) {
+                mergedConflictVc = mergeVC(mergedConflictVc, item.localVc);
+            }
+            if (item.remoteVc) {
+                mergedConflictVc = mergeVC(mergedConflictVc, item.remoteVc);
+            }
         }
 
         const myId = this._identity.deviceId;
+        const resolvedVc = incrementVC(mergedConflictVc, myId);
         const safetySnapshot = this.beginBackupSnapshot({
             reason: `Conflict resolved (${resolution})`,
             strategy: 'conflict-resolve',
         });
 
+        let keptCopyPath = null;
         if (resolution === 'keep-remote') {
             if (!savedAbs) {
                 throw new Error('savedPath is required for keep-remote resolution');
             }
             const { buf, mtimeMs } = await readRegularFileNoFollow(savedAbs);
             const sha = sha256Hex(buf);
-            const prev = this.getEntry(conflictPath);
             await this.writeFileAtomic(conflictPath, buf, {
                 expectedSha256: sha,
                 mtimeMs,
                 includeSecrets: OPT_IN_FILES_SET.has(conflictPath),
-                filterDeviceSettings: false,
+                filterDeviceSettings: conflictPath === 'settings.json' && Boolean(this._state.settings.filterDeviceSettings),
                 backupExisting: true,
                 backupSnapshot: safetySnapshot,
-                vc: incrementVC(prev?.vc || {}, myId),
+                vc: resolvedVc,
                 updatedBy: myId,
             });
             await retryTransientFsOp(() => fsp.unlink(savedAbs)).catch(() => {});
@@ -2865,12 +3336,73 @@ export class SyncStore {
                 await this._recordSnapshotFile(safetySnapshot, savedAbs, cleanSavedPath, 'deleted');
                 await retryTransientFsOp(() => fsp.unlink(savedAbs)).catch(() => {});
             }
-            const prev = this.getEntry(conflictPath);
-            if (prev && !prev.deleted) {
+            const currentSha = prev && !prev.deleted
+                ? prev.sha256
+                : await this.getFileHashIfExists(conflictPath, {
+                    includeSecrets: OPT_IN_FILES_SET.has(conflictPath),
+                    filterDeviceSettings: conflictPath === 'settings.json' && Boolean(this._state.settings.filterDeviceSettings),
+                });
+            if (currentSha) {
                 await this.applyEntryMetadata(conflictPath, {
-                    sha256: prev.sha256,
+                    sha256: currentSha,
                     deleted: false,
-                    vc: incrementVC(prev.vc, myId),
+                    vc: resolvedVc,
+                    updatedBy: myId,
+                });
+            }
+        } else if (resolution === 'keep-both') {
+            if (!savedAbs) {
+                throw new Error('savedPath is required for keep-both resolution');
+            }
+            if (!conflictPath.includes('/')) {
+                throw new Error('Keep Both is not supported for singleton root files; choose Keep Mine or Keep Theirs');
+            }
+            const { buf, mtimeMs } = await readRegularFileNoFollow(savedAbs);
+            const sha = sha256Hex(buf);
+            const segments = conflictPath.split('/');
+            const baseName = segments[segments.length - 1];
+            const ext = path.extname(baseName);
+            const stem = ext ? baseName.slice(0, -ext.length) : baseName;
+            const stamp = formatCompactTimestamp(new Date());
+            let copyName = `${stem} (copy ${stamp})${ext}`;
+            let copyRel = [...segments.slice(0, -1), copyName].join('/');
+            if (!isAllowedRelPath(copyRel, { includeSecrets: OPT_IN_FILES_SET.has(conflictPath) })) {
+                throw new Error('Cannot derive a valid synced sibling path for keep-both');
+            }
+            try {
+                const existingCopyAbs = resolveSafePath(this.dataRoot, copyRel);
+                await fsp.lstat(existingCopyAbs);
+                copyName = `${stem} (copy ${stamp}-${crypto.randomUUID().slice(0, 6)})${ext}`;
+                copyRel = [...segments.slice(0, -1), copyName].join('/');
+            } catch {
+                // Name is available
+            }
+            await this.writeFileAtomic(copyRel, buf, {
+                expectedSha256: sha,
+                mtimeMs,
+                includeSecrets: false,
+                filterDeviceSettings: false,
+                backupExisting: false,
+                backupSnapshot: safetySnapshot,
+                vc: incrementVC({}, myId),
+                updatedBy: myId,
+            });
+            await this._recordSnapshotFile(safetySnapshot, savedAbs, cleanSavedPath, 'deleted');
+            await retryTransientFsOp(() => fsp.unlink(savedAbs)).catch(() => {});
+            keptCopyPath = copyRel;
+            await this._registerKeptGroupChat(conflictPath, copyRel, safetySnapshot);
+
+            const currentSha = prev && !prev.deleted
+                ? prev.sha256
+                : await this.getFileHashIfExists(conflictPath, {
+                    includeSecrets: OPT_IN_FILES_SET.has(conflictPath),
+                    filterDeviceSettings: conflictPath === 'settings.json' && Boolean(this._state.settings.filterDeviceSettings),
+                });
+            if (currentSha) {
+                await this.applyEntryMetadata(conflictPath, {
+                    sha256: currentSha,
+                    deleted: false,
+                    vc: resolvedVc,
                     updatedBy: myId,
                 });
             }
@@ -2895,6 +3427,7 @@ export class SyncStore {
             ok: true,
             path: conflictPath,
             resolution,
+            keptCopyPath,
             backupSnapshotId: snapshotMeta?.id || null,
             remainingConflicts: this.getConflicts().length,
         };

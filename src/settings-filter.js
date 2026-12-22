@@ -151,7 +151,20 @@ export function mergeIncomingSettings(incomingBuffer, existingLocalBuffer) {
     if (existingParsed) {
         for (const topKey of DEVICE_LOCAL_TOP_SETTINGS_KEYS) {
             if (Object.prototype.hasOwnProperty.call(existingParsed, topKey)) {
-                setOwnProp(merged, topKey, deepCloneJson(existingParsed[topKey]));
+                if (
+                    topKey === '_version' &&
+                    typeof existingParsed._version === 'number' &&
+                    Number.isSafeInteger(existingParsed._version) &&
+                    existingParsed._version >= 0
+                ) {
+                    // Bump SillyBunny's optimistic lock version so open tabs cannot clobber synced settings.
+                    const nextVersion = existingParsed._version >= Number.MAX_SAFE_INTEGER
+                        ? Number.MAX_SAFE_INTEGER
+                        : existingParsed._version + 1;
+                    setOwnProp(merged, topKey, nextVersion);
+                } else {
+                    setOwnProp(merged, topKey, deepCloneJson(existingParsed[topKey]));
+                }
             }
         }
 

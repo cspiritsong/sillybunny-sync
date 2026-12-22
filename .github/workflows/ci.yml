@@ -32,3 +32,37 @@ jobs:
 
       - name: Run unit & end-to-end test suite
         run: npm test
+
+  bun-parity:
+    name: Bun Parity (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Bun
+        uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: latest
+
+      - name: Verify Bun module loading & runtime primitives
+        run: |
+          bun -e "
+          import('./server-plugin/index.mjs').then(async (p) => {
+            const { SyncStore } = await import('./src/store.js');
+            const { generateIdentity, encryptBinaryFrame, decryptBinaryFrame } = await import('./src/crypto.js');
+            const { planSync } = await import('./src/diff.js');
+            if (p.info?.id !== 'sillybunny-sync') throw new Error('bad plugin info');
+            const id = generateIdentity('Bun Test');
+            const key = Buffer.alloc(32, 7).toString('base64');
+            const { frame } = encryptBinaryFrame(key, { from: id.deviceId, to: 'peer1', meta: { ok: true }, bodyBuffer: Buffer.from('hello bun') });
+            const dec = decryptBinaryFrame(key, frame, 'peer1');
+            if (dec.body.toString('utf8') !== 'hello bun') throw new Error('frame mismatch');
+            if (!SyncStore || typeof planSync !== 'function') throw new Error('missing exports');
+            console.log('Bun parity smoke OK:', Bun.version, id.deviceId);
+          });
+          "

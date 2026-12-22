@@ -29,12 +29,14 @@ const ALLOWED_SETTINGS_KEYS = new Set([
     'skipVectors',
     'autoBackup',
     'backupScopes',
+    'syncScopes',
     'autoSync',
     'autoSyncIntervalMs',
     'deviceName',
     'randomizeName',
 ]);
 const ALLOWED_BACKUP_SCOPE_KEYS = new Set(['chats', 'settings', 'characters', 'media']);
+const ALLOWED_SYNC_SCOPE_KEYS = ALLOWED_BACKUP_SCOPE_KEYS;
 const PEER_DIFF_TTL_MS = 25_000;
 const BACKUP_BREAKDOWN_TTL_MS = 15_000;
 const ALLOWED_PEER_MODES = new Set(['two-way', 'send-only', 'receive-only']);
@@ -313,6 +315,8 @@ function mapUnexpectedError(err) {
     if (
         msg.startsWith('Conflict copy must be') ||
         msg.startsWith('savedPath is required') ||
+        msg.startsWith('Keep Both is not supported') ||
+        msg.startsWith('Cannot derive a valid synced sibling path') ||
         msg.startsWith('Backup snapshot path')
     ) {
         return { status: 400, body: { error: msg } };
@@ -1337,6 +1341,7 @@ export function createLocalApiHandler({
                 }
 
                 if (runAsync) {
+                    const abortController = new AbortController();
                     const job = {
                         jobId: crypto.randomUUID(),
                         peerId,
@@ -1354,6 +1359,7 @@ export function createLocalApiHandler({
                         finishedAtMs: null,
                         summary: null,
                         error: null,
+                        abortController,
                     };
                     activeSyncJobs.set(peerId, job);
 
@@ -1363,6 +1369,7 @@ export function createLocalApiHandler({
                         dryRun: false,
                         strategy,
                         enableAutoSyncOnComplete,
+                        signal: abortController.signal,
                         onProgress: (evt) => {
                             if (!evt || typeof evt !== 'object') {
                                 return;
@@ -1400,15 +1407,19 @@ export function createLocalApiHandler({
                         job.finishedAtMs = Date.now();
                         job.summary = result?.summary ? { ...result.summary } : null;
                         job.error = null;
+                        job.abortController = null;
                         peerDiffCache.delete(peerId);
                         cachedBackupBreakdownAt = 0;
                     }).catch((err) => {
-                        job.status = 'error';
-                        job.phase = 'error';
+                        const cancelled = err?.code === 'ABORT_ERR' || err?.name === 'AbortError' || abortController.signal.aborted;
+                        job.status = cancelled ? 'cancelled' : 'error';
+                        job.phase = cancelled ? 'cancelled' : 'error';
                         job.currentFile = null;
                         job.finishedAt = new Date().toISOString();
                         job.finishedAtMs = Date.now();
-                        job.error = sanitizeMessage(err?.message, 'Sync failed');
+                        job.error = cancelled ? 'Sync cancelled' : sanitizeMessage(err?.message, 'Sync failed');
+                        job.abortController = null;
+                        peerDiffCache.delete(peerId);
                     });
 
                     return {
@@ -1504,6 +1515,23 @@ export function createLocalApiHandler({
                         scopesPatch[scopeKey] = scopeVal;
                     }
                     patch.backupScopes = scopesPatch;
+                }
+                if (Object.prototype.hasOwnProperty.call(rawBody, 'syncScopes')) {
+                    if (!isPlainObject(rawBody.syncScopes)) {
+                        throw new ApiError(400, 'syncScopes must be an object');
+                    }
+                    const syncScopesPatch = {};
+                    for (const [scopeKey, scopeVal] of Object.entries(rawBody.syncScopes)) {
+                        if (!ALLOWED_SYNC_SCOPE_KEYS.has(scopeKey)) {
+                            throw new ApiError(400, `Unsupported sync scope: ${scopeKey}`);
+                        }
+                        if (typeof scopeVal !== 'boolean') {
+                            throw new ApiError(400, `syncScopes.${scopeKey} must be a boolean`);
+                        }
+                        syncScopesPatch[scopeKey] = scopeVal;
+                    }
+                    patch.syncScopes = syncScopesPatch;
+                    peerDiffCache.clear();
                 }
                 if (Object.prototype.hasOwnProperty.call(rawBody, 'autoSync')) {
                     if (typeof rawBody.autoSync !== 'boolean') {
@@ -1638,6 +1666,50 @@ export function createLocalApiHandler({
                 return {
                     status: 200,
                     body: { ok: true, deleted: true, snapshotId: decodedId },
+                };
+            }
+
+            if (subPath === '/sync/cancel') {
+                if (method !== 'POST') {
+                    return { status: 405, body: { error: 'Method not allowed' } };
+                }
+                if (!isPlainObject(rawBody)) {
+                    throw new ApiError(400, 'Request body must be a JSON object');
+                }
+                const peerId = validatePeerId(rawBody.peerId);
+                const job = activeSyncJobs.get(peerId);
+                if (!job || job.status !== 'running' || !job.abortController) {
+                    return {
+                        status: 200,
+                        body: { ok: true, cancelled: false, status: job?.status || 'idle' },
+                    };
+                }
+                job.abortController.abort(new Error('Sync cancelled by user'));
+                return {
+                    status: 200,
+                    body: {
+                        ok: true,
+                        cancelled: true,
+                        jobId: job.jobId,
+                        peerId,
+                    },
+                };
+            }
+
+            if (subPath === '/conflicts/preview') {
+                if (method !== 'POST') {
+                    return { status: 405, body: { error: 'Method not allowed' } };
+                }
+                if (!isPlainObject(rawBody)) {
+                    throw new ApiError(400, 'Request body must be a JSON object');
+                }
+                const preview = await store.previewConflict({
+                    conflictPath: rawBody.path,
+                    savedPath: rawBody.savedPath ?? null,
+                });
+                return {
+                    status: 200,
+                    body: preview,
                 };
             }
 

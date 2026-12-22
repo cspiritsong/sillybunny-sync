@@ -1,7 +1,7 @@
 {
     "display_name": "SillyBunny Sync",
     "author": "cspiritsong",
-    "version": "0.5.0",
+    "version": "0.6.0",
     "description": "Zero-cloud peer-to-peer local and tailnet sync between SillyBunny instances.",
     "manifest_version": 3,
     "loading_order": 145,

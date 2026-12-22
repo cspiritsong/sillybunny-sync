@@ -214,6 +214,27 @@ async function stopComponents({ autoSync, discovery, peerServer }) {
     }
 }
 
+function resolveConfiguredDataRoot() {
+    if (typeof process.env.SBSYNC_DATA_DIR === 'string' && process.env.SBSYNC_DATA_DIR.trim()) {
+        return path.resolve(process.env.SBSYNC_DATA_DIR.trim());
+    }
+    const baseDataRoot = (typeof globalThis.DATA_ROOT === 'string' && globalThis.DATA_ROOT.trim())
+        ? path.resolve(globalThis.DATA_ROOT.trim())
+        : path.resolve(process.cwd(), 'data');
+    const rawHandle = (typeof process.env.SBSYNC_USER_HANDLE === 'string')
+        ? process.env.SBSYNC_USER_HANDLE.trim()
+        : '';
+    const safeHandle = /^[0-9a-zA-Z_-]{1,64}$/.test(rawHandle)
+        ? rawHandle
+        : 'default-user';
+    const resolved = path.resolve(baseDataRoot, safeHandle);
+    const rel = path.relative(baseDataRoot, resolved);
+    if (!rel || rel.startsWith('..') || path.isAbsolute(rel)) {
+        return path.resolve(baseDataRoot, 'default-user');
+    }
+    return resolved;
+}
+
 export async function init(router) {
     if (!router || typeof router.get !== 'function' || typeof router.post !== 'function' || typeof router.delete !== 'function') {
         throw new TypeError('Express-compatible router is required');
@@ -221,9 +242,7 @@ export async function init(router) {
 
     await exit();
 
-    const configuredDataRoot = path.resolve(
-        process.env.SBSYNC_DATA_DIR || path.resolve(process.cwd(), 'data', 'default-user'),
-    );
+    const configuredDataRoot = resolveConfiguredDataRoot();
     const syncHost = process.env.SBSYNC_HOST || '0.0.0.0';
     const syncPort = parseConfiguredPort(process.env.SBSYNC_PORT, DEFAULT_SYNC_PORT);
     const discoveryPort = parseConfiguredPort(
@@ -393,6 +412,7 @@ export async function init(router) {
             : (req?.path || '/peers/');
     }, { requireAdmin: true }));
     router.post('/sync', mountRoute('POST', '/sync', { requireAdmin: true }));
+    router.post('/sync/cancel', mountRoute('POST', '/sync/cancel', { requireAdmin: true }));
     router.post('/settings', mountRoute('POST', '/settings', { requireAdmin: true }));
     router.post('/backups/create', mountRoute('POST', '/backups/create', { requireAdmin: true }));
     router.post('/backups/restore', mountRoute('POST', '/backups/restore', { requireAdmin: true }));
@@ -402,6 +422,7 @@ export async function init(router) {
             ? `/backups/${encodeURIComponent(snapshotId)}`
             : (req?.path || '/backups/');
     }, { requireAdmin: true }));
+    router.post('/conflicts/preview', mountRoute('POST', '/conflicts/preview', { requireAdmin: false }));
     router.post('/conflicts/resolve', mountRoute('POST', '/conflicts/resolve', { requireAdmin: true }));
 
     const autostartEnv = process.env.SBSYNC_AUTOSTART;

@@ -1,4 +1,5 @@
 import crypto from 'node:crypto';
+import fs from 'node:fs';
 import path from 'node:path';
 import { promisify } from 'node:util';
 import zlib from 'node:zlib';
@@ -6,6 +7,8 @@ import {
     PROTOCOL_VERSION,
     DEFAULT_SYNC_PORT,
     MAX_FILE_BYTES,
+    MAX_CHUNKED_FILE_BYTES,
+    BLOB_CHUNK_BYTES,
     COMPRESSIBLE_EXTENSIONS,
     GZIP_MIN_BYTES,
     DEFAULT_TRANSFER_CONCURRENCY,
@@ -30,7 +33,12 @@ import {
     validatePort,
 } from './crypto.js';
 import { planSync } from './diff.js';
-import { isAllowedRelPath } from './store.js';
+import {
+    isAllowedRelPath,
+    normalizeSyncScopes,
+    intersectSyncScopes,
+    resolveSafePath,
+} from './store.js';
 import {
     normalizeVC,
     incrementVC,
@@ -38,9 +46,13 @@ import {
     compareVC,
     isEmptyVC,
 } from './version-vector.js';
+import { areChatsSemanticallyEqual } from './chat-normalize.js';
 
+const fsp = fs.promises;
 const gzipAsync = promisify(zlib.gzip);
 const gunzipAsync = promisify(zlib.gunzip);
+const CLIENT_CAPABILITIES = Object.freeze(['blob-v1', 'gzip', 'chunked-v1']);
+const DEFAULT_CHUNK_THRESHOLD_BYTES = BLOB_CHUNK_BYTES * 2;
 
 const METADATA_TIMEOUT_MS = 30_000;
 const FAILOVER_CONNECT_TIMEOUT_MS = 4_000;
@@ -103,12 +115,42 @@ function sleep(ms) {
     return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
-async function withTransientRetry(fn, maxRetries = MAX_TRANSFER_RETRIES) {
-    let lastErr = null;
+function createAbortError(message = 'Sync cancelled') {
+    const err = new Error(message);
+    err.name = 'AbortError';
+    err.code = 'ABORT_ERR';
+    err.nonTransient = true;
+    return err;
+}
+
+function throwIfAborted(signal) {
+    if (signal && signal.aborted) {
+        throw createAbortError();
+    }
+}
+
+function combineTimeoutSignal(timeoutMs, signal) {
+    throwIfAborted(signal);
+    const timeoutSig = AbortSignal.timeout(timeoutMs);
+    if (!signal) {
+        return timeoutSig;
+    }
+    if (typeof AbortSignal.any === 'function') {
+        return AbortSignal.any([timeoutSig, signal]);
+    }
+    return signal;
+}
+
+async function withTransientRetry(fn, maxRetries = MAX_TRANSFER_RETRIES, signal = null) {
+    let lastErr;
     for (let attempt = 0; attempt <= maxRetries; attempt += 1) {
+        throwIfAborted(signal);
         try {
             return await fn(attempt);
         } catch (err) {
+            if (signal?.aborted || err?.code === 'ABORT_ERR' || err?.name === 'AbortError') {
+                throw createAbortError();
+            }
             lastErr = err;
             if (attempt >= maxRetries || !isTransientNetworkError(err)) {
                 throw err;
@@ -119,20 +161,36 @@ async function withTransientRetry(fn, maxRetries = MAX_TRANSFER_RETRIES) {
     throw lastErr;
 }
 
-async function runPool(items, concurrency, workerFn) {
+async function runPool(items, concurrency, workerFn, signal = null) {
     const limit = Math.max(1, Math.min(concurrency, items.length || 1));
     let nextIdx = 0;
+    let firstFatalErr = null;
     const runners = [];
     for (let i = 0; i < limit; i += 1) {
         runners.push((async () => {
-            while (nextIdx < items.length) {
+            while (nextIdx < items.length && !firstFatalErr) {
+                if (signal?.aborted) {
+                    firstFatalErr = createAbortError();
+                    return;
+                }
                 const idx = nextIdx;
                 nextIdx += 1;
-                await workerFn(items[idx], idx);
+                try {
+                    await workerFn(items[idx], idx);
+                } catch (err) {
+                    if (signal?.aborted || err?.code === 'ABORT_ERR' || err?.name === 'AbortError') {
+                        firstFatalErr = createAbortError();
+                        return;
+                    }
+                    throw err;
+                }
             }
         })());
     }
     await Promise.all(runners);
+    if (firstFatalErr) {
+        throw firstFatalErr;
+    }
 }
 
 export function normalizeBaseUrl(host, port = DEFAULT_SYNC_PORT) {
@@ -194,7 +252,7 @@ async function fetchHelloAcrossHosts(hosts, port, timeoutMs = METADATA_TIMEOUT_M
     throw lastError || new Error('Failed to reach peer');
 }
 
-async function sendEncryptedRpcSingle({ store, peer, host, port, payload, timeoutMs = METADATA_TIMEOUT_MS }) {
+async function sendEncryptedRpcSingle({ store, peer, host, port, payload, timeoutMs = METADATA_TIMEOUT_MS, signal = null }) {
     const identity = store.getIdentity();
     const baseUrl = normalizeBaseUrl(host, port);
     const reqEnvelope = encryptEnvelope(peer.sessionKey, {
@@ -211,7 +269,7 @@ async function sendEncryptedRpcSingle({ store, peer, host, port, payload, timeou
             'Content-Type': 'application/json',
         },
         body: JSON.stringify(reqEnvelope),
-        signal: AbortSignal.timeout(timeoutMs),
+        signal: combineTimeoutSignal(timeoutMs, signal),
     });
 
     if (body && typeof body === 'object' && body.v === 1) {
@@ -233,7 +291,7 @@ async function sendEncryptedRpcSingle({ store, peer, host, port, payload, timeou
     throw new Error('Unexpected unencrypted RPC response');
 }
 
-async function sendEncryptedRpc({ store, peer, payload, timeoutMs = METADATA_TIMEOUT_MS, allowFailover = true }) {
+async function sendEncryptedRpc({ store, peer, payload, timeoutMs = METADATA_TIMEOUT_MS, allowFailover = true, signal = null }) {
     const candidates = allowFailover
         ? getCandidateHostsForPeer(peer)
         : [peer.host];
@@ -241,6 +299,7 @@ async function sendEncryptedRpc({ store, peer, payload, timeoutMs = METADATA_TIM
 
     let lastErr = null;
     for (let i = 0; i < candidates.length; i += 1) {
+        throwIfAborted(signal);
         const host = candidates[i];
         const perTimeout = (candidates.length > 1 && i < candidates.length - 1)
             ? Math.min(timeoutMs, FAILOVER_CONNECT_TIMEOUT_MS)
@@ -253,6 +312,7 @@ async function sendEncryptedRpc({ store, peer, payload, timeoutMs = METADATA_TIM
                 port,
                 payload,
                 timeoutMs: perTimeout,
+                signal,
             });
             if (host !== peer.host && typeof store.addPeerHost === 'function') {
                 peer.host = host;
@@ -260,6 +320,9 @@ async function sendEncryptedRpc({ store, peer, payload, timeoutMs = METADATA_TIM
             }
             return res;
         } catch (err) {
+            if (signal?.aborted || err?.code === 'ABORT_ERR' || err?.name === 'AbortError') {
+                throw createAbortError();
+            }
             lastErr = err;
             if (!allowFailover || !isTransientNetworkError(err) || i === candidates.length - 1) {
                 throw err;
@@ -276,6 +339,7 @@ async function sendEncryptedBlob({
     meta,
     bodyBuffer = Buffer.alloc(0),
     timeoutMs = TRANSFER_TIMEOUT_MS,
+    signal = null,
 }) {
     const identity = store.getIdentity();
     const targetHost = host || peer.host;
@@ -295,7 +359,7 @@ async function sendEncryptedBlob({
             'Content-Type': 'application/octet-stream',
         },
         body: frame,
-        signal: AbortSignal.timeout(timeoutMs),
+        signal: combineTimeoutSignal(timeoutMs, signal),
     });
 
     const contentType = String(res.headers.get('content-type') || '');
@@ -807,13 +871,13 @@ export async function pollPairRequest({ store, pending } = {}) {
     return { status };
 }
 
-function sanitizeRemoteEntries(rawEntries, { includeSecrets, skipVectors }) {
+function sanitizeRemoteEntries(rawEntries, { includeSecrets, skipVectors, syncScopes = null, maxFileBytes = MAX_FILE_BYTES }) {
     const safe = {};
     if (!rawEntries || typeof rawEntries !== 'object' || Array.isArray(rawEntries)) {
         return safe;
     }
     for (const [relPath, entry] of Object.entries(rawEntries)) {
-        if (!isAllowedRelPath(relPath, { includeSecrets, skipVectors })) {
+        if (!isAllowedRelPath(relPath, { includeSecrets, skipVectors, syncScopes })) {
             continue;
         }
         if (!entry || typeof entry !== 'object' || Array.isArray(entry)) {
@@ -837,7 +901,7 @@ function sanitizeRemoteEntries(rawEntries, { includeSecrets, skipVectors }) {
             continue;
         }
         const size = typeof entry.size === 'number' && Number.isFinite(entry.size) ? entry.size : 0;
-        if (size < 0 || size > MAX_FILE_BYTES) {
+        if (size < 0 || size > maxFileBytes) {
             continue;
         }
         const mtimeMs = typeof entry.mtimeMs === 'number' && Number.isFinite(entry.mtimeMs) ? entry.mtimeMs : 0;
@@ -862,6 +926,9 @@ export async function syncWithPeer({
     strategy = null,
     concurrency = DEFAULT_TRANSFER_CONCURRENCY,
     enableAutoSyncOnComplete = false,
+    signal = null,
+    chunkThresholdBytes = DEFAULT_CHUNK_THRESHOLD_BYTES,
+    chunkSizeBytes = BLOB_CHUNK_BYTES,
     onProgress,
 } = {}) {
     if (!store) {
@@ -905,8 +972,11 @@ export async function syncWithPeer({
         const localIncludeSecrets = Boolean(localSettings.includeSecrets);
         const localFilterSettings = Boolean(localSettings.filterDeviceSettings);
         const localSkipVectors = Boolean(localSettings.skipVectors);
+        const localSyncScopes = normalizeSyncScopes(localSettings.syncScopes);
         const propagateDeletes = Boolean(localSettings.propagateDeletes);
         const effectiveMode = peer.mode || 'two-way';
+
+        throwIfAborted(signal);
 
         let done = 0;
         let total = 0;
@@ -929,6 +999,8 @@ export async function syncWithPeer({
             includeSecrets: localIncludeSecrets,
             filterDeviceSettings: localFilterSettings,
             skipVectors: localSkipVectors,
+            syncScopes: localSyncScopes,
+            maxFileBytes: MAX_CHUNKED_FILE_BYTES,
         });
 
         const manifestRes = await sendEncryptedRpc({
@@ -939,8 +1011,11 @@ export async function syncWithPeer({
                 includeSecrets: localIncludeSecrets,
                 filterDeviceSettings: localFilterSettings,
                 skipVectors: localSkipVectors,
+                syncScopes: localSyncScopes,
+                capabilities: CLIENT_CAPABILITIES,
             },
             timeoutMs: METADATA_TIMEOUT_MS,
+            signal,
         });
         const remoteManifest = manifestRes.data;
         if (!remoteManifest || remoteManifest.ok !== true) {
@@ -950,6 +1025,8 @@ export async function syncWithPeer({
         const remoteCaps = new Set(Array.isArray(remoteManifest.capabilities) ? remoteManifest.capabilities : []);
         const useBlobTransport = remoteCaps.has('blob-v1');
         const useGzip = useBlobTransport && remoteCaps.has('gzip');
+        const useChunkedTransport = useBlobTransport && remoteCaps.has('chunked-v1');
+        const effectiveMaxFileBytes = useChunkedTransport ? MAX_CHUNKED_FILE_BYTES : MAX_FILE_BYTES;
 
         const effectiveIncludeSecrets = Boolean(
             localIncludeSecrets && remoteManifest.includeSecrets,
@@ -960,18 +1037,40 @@ export async function syncWithPeer({
         const effectiveSkipVectors = Boolean(
             localSkipVectors || remoteManifest.skipVectors,
         );
+        const effectiveSyncScopes = intersectSyncScopes(localSyncScopes, remoteManifest.syncScopes);
 
-        if (effectiveFilterSettings !== localFilterSettings || effectiveSkipVectors !== localSkipVectors) {
+        const syncScopesChanged = (
+            effectiveSyncScopes.chats !== localSyncScopes.chats ||
+            effectiveSyncScopes.settings !== localSyncScopes.settings ||
+            effectiveSyncScopes.characters !== localSyncScopes.characters ||
+            effectiveSyncScopes.media !== localSyncScopes.media
+        );
+
+        if (
+            effectiveFilterSettings !== localFilterSettings ||
+            effectiveSkipVectors !== localSkipVectors ||
+            syncScopesChanged ||
+            !useChunkedTransport
+        ) {
             localManifest = await store.reconcileManifest({
                 includeSecrets: effectiveIncludeSecrets,
                 filterDeviceSettings: effectiveFilterSettings,
                 skipVectors: effectiveSkipVectors,
+                syncScopes: effectiveSyncScopes,
+                maxFileBytes: effectiveMaxFileBytes,
             });
         }
 
         const localEntries = {};
         for (const [relPath, entry] of Object.entries(localManifest.entries || {})) {
-            if (isAllowedRelPath(relPath, { includeSecrets: effectiveIncludeSecrets, skipVectors: effectiveSkipVectors })) {
+            if (!entry.deleted && typeof entry.size === 'number' && entry.size > effectiveMaxFileBytes) {
+                continue;
+            }
+            if (isAllowedRelPath(relPath, {
+                includeSecrets: effectiveIncludeSecrets,
+                skipVectors: effectiveSkipVectors,
+                syncScopes: effectiveSyncScopes,
+            })) {
                 localEntries[relPath] = entry;
             }
         }
@@ -979,6 +1078,8 @@ export async function syncWithPeer({
         const remoteEntries = sanitizeRemoteEntries(remoteManifest.entries, {
             includeSecrets: effectiveIncludeSecrets,
             skipVectors: effectiveSkipVectors,
+            syncScopes: effectiveSyncScopes,
+            maxFileBytes: effectiveMaxFileBytes,
         });
 
         const plan = planSync({
@@ -1073,8 +1174,10 @@ export async function syncWithPeer({
                             includeSecrets: effectiveIncludeSecrets,
                             filterDeviceSettings: effectiveFilterSettings,
                             skipVectors: effectiveSkipVectors,
+                            syncScopes: effectiveSyncScopes,
                         },
                         timeoutMs: TRANSFER_TIMEOUT_MS,
+                        signal,
                     });
                     if (!res.meta || res.meta.ok !== true || typeof res.meta.sha256 !== 'string') {
                         const err = new Error(res.meta?.error || 'Remote getBlob failed');
@@ -1092,7 +1195,7 @@ export async function syncWithPeer({
                         vc: res.meta.vc,
                         wireBytes: res.wireBytes || res.body.length,
                     };
-                });
+                }, MAX_TRANSFER_RETRIES, signal);
             }
 
             return withTransientRetry(async () => {
@@ -1105,8 +1208,10 @@ export async function syncWithPeer({
                         includeSecrets: effectiveIncludeSecrets,
                         filterDeviceSettings: effectiveFilterSettings,
                         skipVectors: effectiveSkipVectors,
+                        syncScopes: effectiveSyncScopes,
                     },
                     timeoutMs: TRANSFER_TIMEOUT_MS,
+                    signal,
                 });
                 const fileRes = res.data;
                 if (!fileRes || fileRes.ok !== true || typeof fileRes.sha256 !== 'string' || typeof fileRes.dataBase64 !== 'string') {
@@ -1120,7 +1225,260 @@ export async function syncWithPeer({
                     vc: fileRes.vc,
                     wireBytes: Math.ceil(buf.length * 1.78),
                 };
+            }, MAX_TRANSFER_RETRIES, signal);
+        };
+
+        const pullFileChunked = async (relPath, remoteEntry) => {
+            const targetAbs = resolveSafePath(store.dataRoot, relPath, {
+                includeSecrets: effectiveIncludeSecrets,
+                skipVectors: effectiveSkipVectors,
+                syncScopes: effectiveSyncScopes,
             });
+            await fsp.mkdir(path.dirname(targetAbs), { recursive: true });
+            const stagedTmp = path.join(path.dirname(targetAbs), `.sb-sync-pull-${crypto.randomUUID()}.tmp`);
+            let fh = null;
+            let committed = false;
+            try {
+                fh = await fsp.open(stagedTmp, 'wx', 0o600);
+                let offset = 0;
+                let eof = false;
+                let totalWire = 0;
+                let remoteSha = remoteEntry?.sha256 || null;
+                let remoteMtimeMs = remoteEntry?.mtimeMs || 0;
+                let remoteVc = remoteEntry?.vc || {};
+                const effectiveChunkLen = Math.max(1024, Math.min(chunkSizeBytes || BLOB_CHUNK_BYTES, MAX_FILE_BYTES));
+
+                while (!eof) {
+                    throwIfAborted(signal);
+                    const res = await withTransientRetry(async () => sendEncryptedBlob({
+                        store,
+                        peer,
+                        meta: {
+                            op: 'getBlobChunk',
+                            path: relPath,
+                            offset,
+                            length: effectiveChunkLen,
+                            includeSecrets: effectiveIncludeSecrets,
+                            skipVectors: effectiveSkipVectors,
+                            syncScopes: effectiveSyncScopes,
+                        },
+                        timeoutMs: TRANSFER_TIMEOUT_MS,
+                        signal,
+                    }), MAX_TRANSFER_RETRIES, signal);
+                    if (!res.meta || res.meta.ok !== true) {
+                        const err = new Error(res.meta?.error || 'Remote getBlobChunk failed');
+                        err.nonTransient = true;
+                        throw err;
+                    }
+                    if (res.body.length > 0) {
+                        await fh.write(res.body, 0, res.body.length, offset);
+                        offset += res.body.length;
+                    }
+                    totalWire += res.wireBytes || res.body.length;
+                    if (typeof res.meta.sha256 === 'string' && SHA256_HEX_RE.test(res.meta.sha256)) {
+                        remoteSha = res.meta.sha256.toLowerCase();
+                    }
+                    if (typeof res.meta.mtimeMs === 'number' && Number.isFinite(res.meta.mtimeMs)) {
+                        remoteMtimeMs = res.meta.mtimeMs;
+                    }
+                    if (res.meta.vc) {
+                        remoteVc = mergeVC(remoteVc, normalizeVC(res.meta.vc));
+                    }
+                    eof = Boolean(res.meta.eof) || res.body.length === 0;
+                }
+                await fh.sync().catch(() => {});
+                await fh.close();
+                fh = null;
+
+                if (!remoteSha) {
+                    throw new Error('Missing expected SHA-256 for chunked pull');
+                }
+                const localEntry = hasOwn(localEntries, relPath) ? localEntries[relPath] : null;
+                const isForceOverwrite = Boolean(plan.forceOverwrite && hasOwn(plan.forceOverwrite, relPath) && plan.forceOverwrite[relPath]);
+                const currentLocalHash = await store.getFileHashIfExists(relPath, {
+                    includeSecrets: effectiveIncludeSecrets,
+                    filterDeviceSettings: false,
+                    skipVectors: effectiveSkipVectors,
+                    syncScopes: effectiveSyncScopes,
+                });
+
+                if (!isForceOverwrite && currentLocalHash !== null && currentLocalHash !== remoteSha) {
+                    const localChangedDuringSync = !localEntry || localEntry.deleted || currentLocalHash !== localEntry.sha256;
+                    const notDominated = localEntry && !localEntry.deleted && compareVC(remoteVc, localEntry.vc) !== 'dominates';
+                    if (localChangedDuringSync || notDominated) {
+                        const savedPath = await store.saveConflictCopyFromTempPath(relPath, stagedTmp, {
+                            remoteDeviceId: peerId,
+                            mtimeMs: remoteMtimeMs,
+                            includeSecrets: effectiveIncludeSecrets,
+                        });
+                        committed = true;
+                        conflicts.push({
+                            path: relPath,
+                            savedPath,
+                            reason: 'concurrent_local_edit',
+                            localSha256: currentLocalHash,
+                            remoteSha256: remoteSha,
+                            localVc: localEntry?.vc || {},
+                            remoteVc,
+                        });
+                        return {
+                            conflicted: true,
+                            size: offset,
+                            wireBytes: totalWire,
+                        };
+                    }
+                }
+
+                let writeVc = mergeVC(localEntry?.vc || {}, remoteVc);
+                if (isEmptyVC(writeVc)) {
+                    writeVc = incrementVC({}, peerId);
+                } else if (hasOwn(plan.resolvedVcs, relPath)) {
+                    writeVc = incrementVC(mergeVC(plan.resolvedVcs[relPath], remoteVc), myId);
+                    remoteMetaUpdates[relPath] = {
+                        sha256: remoteSha,
+                        deleted: false,
+                        vc: writeVc,
+                    };
+                }
+                const saved = await store.commitStagedFileAtomic(relPath, stagedTmp, {
+                    expectedSha256: remoteSha,
+                    mtimeMs: remoteMtimeMs,
+                    includeSecrets: effectiveIncludeSecrets,
+                    skipVectors: effectiveSkipVectors,
+                    syncScopes: effectiveSyncScopes,
+                    backupExisting: Boolean(currentLocalHash) || isForceOverwrite,
+                    backupSnapshot: syncBackup,
+                    deferStateFlush: true,
+                    vc: writeVc,
+                    updatedBy: peerId,
+                });
+                committed = true;
+                return {
+                    conflicted: false,
+                    size: saved.size,
+                    wireBytes: totalWire,
+                };
+            } finally {
+                if (fh) {
+                    await fh.close().catch(() => {});
+                }
+                if (!committed) {
+                    await fsp.unlink(stagedTmp).catch(() => {});
+                }
+            }
+        };
+
+        const pushFileChunked = async ({ relPath, localEntry, pushVc, isForceOverwrite }) => {
+            const absPath = resolveSafePath(store.dataRoot, relPath, {
+                includeSecrets: effectiveIncludeSecrets,
+                skipVectors: effectiveSkipVectors,
+                syncScopes: effectiveSyncScopes,
+            });
+            const lst = await fsp.lstat(absPath);
+            if (lst.isSymbolicLink() || !lst.isFile()) {
+                throw new Error('Target is not a regular file');
+            }
+            const fileSha = localEntry?.sha256 || await store.getFileHashIfExists(relPath, {
+                includeSecrets: effectiveIncludeSecrets,
+                filterDeviceSettings: false,
+                skipVectors: effectiveSkipVectors,
+                syncScopes: effectiveSyncScopes,
+            });
+            const totalSize = lst.size;
+            const mtimeMs = lst.mtimeMs;
+            const startRes = await withTransientRetry(async () => sendEncryptedBlob({
+                store,
+                peer,
+                meta: {
+                    op: 'putBlobChunkStart',
+                    path: relPath,
+                    sha256: fileSha,
+                    totalSize,
+                    mtimeMs,
+                    vc: pushVc,
+                    forceOverwrite: isForceOverwrite,
+                    includeSecrets: effectiveIncludeSecrets,
+                    skipVectors: effectiveSkipVectors,
+                    syncScopes: effectiveSyncScopes,
+                },
+                timeoutMs: METADATA_TIMEOUT_MS,
+                signal,
+            }), MAX_TRANSFER_RETRIES, signal);
+            if (!startRes.meta || startRes.meta.ok !== true || typeof startRes.meta.uploadId !== 'string') {
+                return { putRes: startRes.meta, wireBytes: startRes.wireBytes || 0, size: totalSize, sha256: fileSha };
+            }
+            const uploadId = startRes.meta.uploadId;
+            const effectiveChunkLen = Math.max(
+                1024,
+                Math.min(chunkSizeBytes || BLOB_CHUNK_BYTES, startRes.meta.chunkSize || BLOB_CHUNK_BYTES),
+            );
+            let offset = 0;
+            let totalWire = startRes.wireBytes || 0;
+            let committed = false;
+            try {
+                while (offset < totalSize || (totalSize === 0 && offset === 0)) {
+                    throwIfAborted(signal);
+                    const chunkData = await store.readFileChunkSafe(relPath, {
+                        offset,
+                        length: effectiveChunkLen,
+                        includeSecrets: effectiveIncludeSecrets,
+                        skipVectors: effectiveSkipVectors,
+                        syncScopes: effectiveSyncScopes,
+                    });
+                    const chunkRes = await withTransientRetry(async () => sendEncryptedBlob({
+                        store,
+                        peer,
+                        meta: {
+                            op: 'putBlobChunk',
+                            uploadId,
+                            offset,
+                        },
+                        bodyBuffer: chunkData.chunk,
+                        timeoutMs: TRANSFER_TIMEOUT_MS,
+                        signal,
+                    }), MAX_TRANSFER_RETRIES, signal);
+                    totalWire += chunkRes.wireBytes || chunkData.chunk.length;
+                    if (!chunkRes.meta || chunkRes.meta.ok !== true) {
+                        return { putRes: chunkRes.meta, wireBytes: totalWire, size: totalSize, sha256: fileSha };
+                    }
+                    offset += chunkData.chunk.length;
+                    if (chunkData.eof || totalSize === 0) {
+                        break;
+                    }
+                }
+                const commitRes = await withTransientRetry(async () => sendEncryptedBlob({
+                    store,
+                    peer,
+                    meta: {
+                        op: 'putBlobChunkCommit',
+                        uploadId,
+                    },
+                    timeoutMs: TRANSFER_TIMEOUT_MS,
+                    signal,
+                }), MAX_TRANSFER_RETRIES, signal);
+                committed = true;
+                totalWire += commitRes.wireBytes || 0;
+                return {
+                    putRes: commitRes.meta,
+                    wireBytes: totalWire,
+                    size: totalSize,
+                    sha256: fileSha,
+                };
+            } finally {
+                if (!committed) {
+                    // Best-effort abort so server closes fd and deletes staged temp file immediately even on cancel.
+                    await sendEncryptedBlob({
+                        store,
+                        peer,
+                        meta: {
+                            op: 'putBlobChunkAbort',
+                            uploadId,
+                        },
+                        timeoutMs: 5_000,
+                        signal: null,
+                    }).catch(() => {});
+                }
+            }
         };
 
         const uploadFileToRemote = async ({ relPath, rawFile, pushVc, isForceOverwrite }) => {
@@ -1144,6 +1502,7 @@ export async function syncWithPeer({
                     includeSecrets: effectiveIncludeSecrets,
                     filterDeviceSettings: effectiveFilterSettings,
                     skipVectors: effectiveSkipVectors,
+                    syncScopes: effectiveSyncScopes,
                 };
                 if (isForceOverwrite) {
                     meta.forceOverwrite = true;
@@ -1155,12 +1514,13 @@ export async function syncWithPeer({
                         meta,
                         bodyBuffer: wireBuf,
                         timeoutMs: TRANSFER_TIMEOUT_MS,
+                        signal,
                     });
                     return {
                         putRes: res.meta,
                         wireBytes: res.wireBytes || wireBuf.length,
                     };
-                });
+                }, MAX_TRANSFER_RETRIES, signal);
             }
 
             const putPayload = {
@@ -1173,6 +1533,7 @@ export async function syncWithPeer({
                 includeSecrets: effectiveIncludeSecrets,
                 filterDeviceSettings: effectiveFilterSettings,
                 skipVectors: effectiveSkipVectors,
+                syncScopes: effectiveSyncScopes,
             };
             if (isForceOverwrite) {
                 putPayload.forceOverwrite = true;
@@ -1183,12 +1544,13 @@ export async function syncWithPeer({
                     peer,
                     payload: putPayload,
                     timeoutMs: TRANSFER_TIMEOUT_MS,
+                    signal,
                 });
                 return {
                     putRes: res.data,
                     wireBytes: Math.ceil(rawFile.size * 1.78),
                 };
-            });
+            }, MAX_TRANSFER_RETRIES, signal);
         };
 
         const batchStarted = typeof store.beginBatch === 'function';
@@ -1210,6 +1572,7 @@ export async function syncWithPeer({
         try {
             if (plan.pull.length > 0) {
                 await runPool(plan.pull, concurrency, async (relPath) => {
+                    throwIfAborted(signal);
                     emit({
                         phase: 'pulling',
                         peerId,
@@ -1222,6 +1585,23 @@ export async function syncWithPeer({
                         wireBytes,
                     });
                     try {
+                        const remoteEntry = hasOwn(remoteEntries, relPath) ? remoteEntries[relPath] : null;
+                        if (
+                            useChunkedTransport &&
+                            relPath !== 'settings.json' &&
+                            remoteEntry &&
+                            typeof remoteEntry.size === 'number' &&
+                            remoteEntry.size > chunkThresholdBytes
+                        ) {
+                            const chunkedRes = await pullFileChunked(relPath, remoteEntry);
+                            bytesTransferred += chunkedRes.size;
+                            wireBytes += chunkedRes.wireBytes;
+                            if (!chunkedRes.conflicted) {
+                                pulled.push(relPath);
+                            }
+                            return;
+                        }
+
                         const fileRes = await fetchRemoteFile(relPath);
                         const expectedSha = fileRes.sha256;
                         const buf = fileRes.buf;
@@ -1230,7 +1610,6 @@ export async function syncWithPeer({
                             return;
                         }
 
-                        const remoteEntry = hasOwn(remoteEntries, relPath) ? remoteEntries[relPath] : null;
                         const fileVc = normalizeVC(fileRes.vc);
                         const remoteVc = !isEmptyVC(fileVc)
                             ? mergeVC(remoteEntry?.vc || {}, fileVc)
@@ -1240,6 +1619,7 @@ export async function syncWithPeer({
                             includeSecrets: effectiveIncludeSecrets,
                             filterDeviceSettings: effectiveFilterSettings,
                             skipVectors: effectiveSkipVectors,
+                            syncScopes: effectiveSyncScopes,
                         });
                         const localEntry = hasOwn(localEntries, relPath) ? localEntries[relPath] : null;
                         const isForceOverwrite = Boolean(
@@ -1252,6 +1632,39 @@ export async function syncWithPeer({
                             const localChangedDuringSync = !localEntry || localEntry.deleted || currentLocalHash !== localEntry.sha256;
                             const notDominated = localEntry && !localEntry.deleted && compareVC(remoteVc, localEntry.vc) !== 'dominates';
                             if (localChangedDuringSync || notDominated) {
+                                // Align disk bytes when only rotated integrity slug differs so both peers converge to identical SHA-256.
+                                if (relPath.toLowerCase().endsWith('.jsonl')) {
+                                    try {
+                                        const localRaw = await store.readFileRawSafe(relPath, {
+                                            includeSecrets: effectiveIncludeSecrets,
+                                            filterDeviceSettings: effectiveFilterSettings,
+                                            skipVectors: effectiveSkipVectors,
+                                            syncScopes: effectiveSyncScopes,
+                                        });
+                                        if (areChatsSemanticallyEqual(localRaw.buffer, buf)) {
+                                            const mergedVc = mergeVC(localEntry?.vc || {}, remoteVc);
+                                            await store.writeFileAtomic(relPath, buf, {
+                                                expectedSha256: expectedSha,
+                                                mtimeMs: fileRes.mtimeMs,
+                                                includeSecrets: effectiveIncludeSecrets,
+                                                filterDeviceSettings: effectiveFilterSettings,
+                                                skipVectors: effectiveSkipVectors,
+                                                syncScopes: effectiveSyncScopes,
+                                                backupExisting: false,
+                                                backupSnapshot: null,
+                                                deferStateFlush: true,
+                                                vc: mergedVc,
+                                                updatedBy: peerId,
+                                            });
+                                            remoteMetaUpdates[relPath] = { sha256: expectedSha, deleted: false, vc: mergedVc };
+                                            bytesTransferred += buf.length;
+                                            wireBytes += fileRes.wireBytes || buf.length;
+                                            return;
+                                        }
+                                    } catch {
+                                        // Fall through to conflict copy
+                                    }
+                                }
                                 const savedPath = await store.saveConflictCopy(relPath, buf, {
                                     remoteDeviceId: peerId,
                                     mtimeMs: fileRes.mtimeMs,
@@ -1265,6 +1678,8 @@ export async function syncWithPeer({
                                     reason: 'concurrent_local_edit',
                                     localSha256: currentLocalHash,
                                     remoteSha256: expectedSha,
+                                    localVc: localEntry?.vc || {},
+                                    remoteVc,
                                 });
                                 return;
                             }
@@ -1299,6 +1714,7 @@ export async function syncWithPeer({
                             includeSecrets: effectiveIncludeSecrets,
                             filterDeviceSettings: effectiveFilterSettings,
                             skipVectors: effectiveSkipVectors,
+                            syncScopes: effectiveSyncScopes,
                             backupExisting: Boolean(currentLocalHash) || isForceOverwrite,
                             backupSnapshot: syncBackup,
                             deferStateFlush: true,
@@ -1309,6 +1725,9 @@ export async function syncWithPeer({
                         wireBytes += fileRes.wireBytes || buf.length;
                         pulled.push(relPath);
                     } catch (err) {
+                        if (signal?.aborted || err?.code === 'ABORT_ERR' || err?.name === 'AbortError') {
+                            throw createAbortError();
+                        }
                         errors.push({ op: 'pull', path: relPath, error: err?.message || 'Pull failed' });
                     } finally {
                         done += 1;
@@ -1324,11 +1743,12 @@ export async function syncWithPeer({
                             wireBytes,
                         });
                     }
-                });
+                }, signal);
             }
 
             if (plan.push.length > 0) {
                 await runPool(plan.push, concurrency, async (relPath) => {
+                    throwIfAborted(signal);
                     emit({
                         phase: 'pushing',
                         peerId,
@@ -1341,11 +1761,6 @@ export async function syncWithPeer({
                         wireBytes,
                     });
                     try {
-                        const rawFile = await store.readFileRawSafe(relPath, {
-                            includeSecrets: effectiveIncludeSecrets,
-                            filterDeviceSettings: effectiveFilterSettings,
-                            skipVectors: effectiveSkipVectors,
-                        });
                         let localEntry = store.getEntry(relPath) || (hasOwn(localEntries, relPath) ? localEntries[relPath] : null);
                         const remoteEntry = hasOwn(remoteEntries, relPath) ? remoteEntries[relPath] : null;
                         const isForceOverwrite = Boolean(
@@ -1353,6 +1768,74 @@ export async function syncWithPeer({
                             hasOwn(plan.forceOverwrite, relPath) &&
                             plan.forceOverwrite[relPath],
                         );
+
+                        if (
+                            useChunkedTransport &&
+                            relPath !== 'settings.json' &&
+                            localEntry &&
+                            typeof localEntry.size === 'number' &&
+                            localEntry.size > chunkThresholdBytes
+                        ) {
+                            const prevLocalVc = normalizeVC(localEntry.vc);
+                            let pushVc = !isEmptyVC(prevLocalVc) ? prevLocalVc : incrementVC({}, myId);
+                            if (isForceOverwrite) {
+                                pushVc = incrementVC(mergeVC(pushVc, remoteEntry?.vc || {}), myId);
+                            } else if (hasOwn(plan.resolvedVcs, relPath)) {
+                                pushVc = incrementVC(mergeVC(plan.resolvedVcs[relPath], pushVc), myId);
+                            }
+                            if (compareVC(pushVc, prevLocalVc) !== 'equal') {
+                                localEntry = await store.applyEntryMetadata(relPath, {
+                                    sha256: localEntry.sha256,
+                                    deleted: false,
+                                    vc: pushVc,
+                                    size: localEntry.size,
+                                    mtimeMs: localEntry.mtimeMs,
+                                    updatedBy: myId,
+                                }, { deferStateFlush: true });
+                            }
+                            const { putRes, wireBytes: sentWire, size: sentSize, sha256: sentSha } = await pushFileChunked({
+                                relPath,
+                                localEntry,
+                                pushVc,
+                                isForceOverwrite,
+                            });
+                            if (!putRes || putRes.ok !== true) {
+                                errors.push({ op: 'push', path: relPath, error: putRes?.error || 'Remote chunked push failed' });
+                                return;
+                            }
+                            if (putRes.mode === 'conflict') {
+                                conflicts.push({
+                                    path: relPath,
+                                    remoteSavedPath: putRes.savedPath || null,
+                                    reason: 'remote_conflict',
+                                    localSha256: sentSha,
+                                    remoteSha256: putRes.localSha256 || null,
+                                    localVc: pushVc,
+                                    remoteVc: normalizeVC(putRes.localVc),
+                                });
+                                return;
+                            }
+                            const ackVc = normalizeVC(putRes.vc);
+                            const mergedAckVc = mergeVC(pushVc, ackVc);
+                            if (!isEmptyVC(mergedAckVc) && compareVC(mergedAckVc, localEntry.vc) !== 'equal') {
+                                localMetaUpdates[relPath] = {
+                                    sha256: sentSha,
+                                    deleted: false,
+                                    vc: mergedAckVc,
+                                };
+                            }
+                            bytesTransferred += sentSize;
+                            wireBytes += sentWire || sentSize;
+                            pushed.push(relPath);
+                            return;
+                        }
+
+                        const rawFile = await store.readFileRawSafe(relPath, {
+                            includeSecrets: effectiveIncludeSecrets,
+                            filterDeviceSettings: effectiveFilterSettings,
+                            skipVectors: effectiveSkipVectors,
+                            syncScopes: effectiveSyncScopes,
+                        });
                         let pushVc;
 
                         if (localEntry && !localEntry.deleted && localEntry.sha256 === rawFile.sha256 && !isEmptyVC(localEntry.vc)) {
@@ -1408,6 +1891,8 @@ export async function syncWithPeer({
                                 reason: 'remote_conflict',
                                 localSha256: rawFile.sha256,
                                 remoteSha256: putRes.localSha256 || null,
+                                localVc: pushVc,
+                                remoteVc: normalizeVC(putRes.localVc),
                             });
                             return;
                         }
@@ -1423,6 +1908,9 @@ export async function syncWithPeer({
                         wireBytes += sentWire || rawFile.size;
                         pushed.push(relPath);
                     } catch (err) {
+                        if (signal?.aborted || err?.code === 'ABORT_ERR' || err?.name === 'AbortError') {
+                            throw createAbortError();
+                        }
                         errors.push({ op: 'push', path: relPath, error: err?.message || 'Push failed' });
                     } finally {
                         done += 1;
@@ -1438,10 +1926,11 @@ export async function syncWithPeer({
                             wireBytes,
                         });
                     }
-                });
+                }, signal);
             }
 
             for (const conflict of plan.conflicts) {
+                throwIfAborted(signal);
                 emit({
                     phase: 'pulling',
                     peerId,
@@ -1462,6 +1951,46 @@ export async function syncWithPeer({
                         conflicts.push({ ...conflict, savedPath: null });
                         continue;
                     }
+                    const latestRemoteVc = mergeVC(conflict.remoteVc || {}, normalizeVC(fileRes.vc));
+
+                    // Align disk bytes when both sides hold identical messages with rotated integrity slugs so raw SHA-256 converges.
+                    if (conflict.path.toLowerCase().endsWith('.jsonl')) {
+                        try {
+                            const localRaw = await store.readFileRawSafe(conflict.path, {
+                                includeSecrets: effectiveIncludeSecrets,
+                                filterDeviceSettings: effectiveFilterSettings,
+                                skipVectors: effectiveSkipVectors,
+                                syncScopes: effectiveSyncScopes,
+                            });
+                            if (areChatsSemanticallyEqual(localRaw.buffer, buf)) {
+                                const mergedVc = mergeVC(conflict.localVc || {}, latestRemoteVc);
+                                await store.writeFileAtomic(conflict.path, buf, {
+                                    expectedSha256: expectedSha,
+                                    mtimeMs: fileRes.mtimeMs,
+                                    includeSecrets: effectiveIncludeSecrets,
+                                    filterDeviceSettings: effectiveFilterSettings,
+                                    skipVectors: effectiveSkipVectors,
+                                    syncScopes: effectiveSyncScopes,
+                                    backupExisting: false,
+                                    backupSnapshot: null,
+                                    deferStateFlush: true,
+                                    vc: mergedVc,
+                                    updatedBy: peerId,
+                                });
+                                remoteMetaUpdates[conflict.path] = {
+                                    sha256: expectedSha,
+                                    deleted: false,
+                                    vc: mergedVc,
+                                };
+                                bytesTransferred += buf.length;
+                                wireBytes += fileRes.wireBytes || buf.length;
+                                continue;
+                            }
+                        } catch {
+                            // Fall through to safe conflict copy
+                        }
+                    }
+
                     const savedPath = await store.saveConflictCopy(conflict.path, buf, {
                         remoteDeviceId: peerId,
                         mtimeMs: fileRes.mtimeMs,
@@ -1471,9 +2000,13 @@ export async function syncWithPeer({
                     wireBytes += fileRes.wireBytes || buf.length;
                     conflicts.push({
                         ...conflict,
+                        remoteVc: latestRemoteVc,
                         savedPath,
                     });
                 } catch (err) {
+                    if (signal?.aborted || err?.code === 'ABORT_ERR' || err?.name === 'AbortError') {
+                        throw createAbortError();
+                    }
                     errors.push({ op: 'conflict', path: conflict.path, error: err?.message || 'Conflict pull failed' });
                     conflicts.push({ ...conflict, savedPath: null });
                 } finally {
@@ -1494,6 +2027,7 @@ export async function syncWithPeer({
 
             if (propagateDeletes) {
                 for (const relPath of plan.deleteLocal) {
+                    throwIfAborted(signal);
                     emit({
                         phase: 'finalizing',
                         peerId,
@@ -1521,11 +2055,13 @@ export async function syncWithPeer({
                             includeSecrets: effectiveIncludeSecrets,
                             filterDeviceSettings: effectiveFilterSettings,
                             skipVectors: effectiveSkipVectors,
+                            syncScopes: effectiveSyncScopes,
                         });
                         const mergedVc = mergeVC(localEntry.vc, remoteEntry.vc);
                         if (currentLocalHash && currentLocalHash === localEntry.sha256) {
                             const trashed = await store.trashFile(relPath, {
                                 includeSecrets: effectiveIncludeSecrets,
+                                syncScopes: effectiveSyncScopes,
                                 backupSnapshot: syncBackup,
                                 vc: mergedVc,
                                 updatedBy: peerId,
@@ -1559,6 +2095,7 @@ export async function syncWithPeer({
                 }
 
                 for (const relPath of plan.deleteRemote) {
+                    throwIfAborted(signal);
                     emit({
                         phase: 'finalizing',
                         peerId,
@@ -1585,8 +2122,10 @@ export async function syncWithPeer({
                                 includeSecrets: effectiveIncludeSecrets,
                                 filterDeviceSettings: effectiveFilterSettings,
                                 skipVectors: effectiveSkipVectors,
+                                syncScopes: effectiveSyncScopes,
                             },
                             timeoutMs: METADATA_TIMEOUT_MS,
+                            signal,
                         });
                         if (res.data && res.data.ok === true) {
                             const ackVc = normalizeVC(res.data.vc);

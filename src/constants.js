@@ -11,6 +11,8 @@ export const DEFAULT_AUTO_SYNC_INTERVAL_MS = 30_000;
 export const AUTO_SYNC_DEBOUNCE_MS = 5_000;
 export const AUTO_SYNC_MAX_BACKOFF_MS = 5 * 60 * 1000;
 export const MAX_FILE_BYTES = 100 * 1024 * 1024;
+export const MAX_CHUNKED_FILE_BYTES = 500 * 1024 * 1024;
+export const BLOB_CHUNK_BYTES = 4 * 1024 * 1024;
 export const PAIR_TTL_MS = 10 * 60 * 1000;
 export const PAIR_MAX_ATTEMPTS = 5;
 export const RPC_MAX_SKEW_MS = 120 * 1000;
@@ -33,6 +35,13 @@ export const DEFAULT_BACKUP_SCOPES = Object.freeze({
     media: false,
 });
 
+export const DEFAULT_SYNC_SCOPES = Object.freeze({
+    chats: true,
+    settings: true,
+    characters: true,
+    media: true,
+});
+
 const BACKUP_CATEGORY_BY_TOP = Object.freeze({
     'chats': 'chats',
     'group chats': 'chats',
@@ -45,6 +54,8 @@ const BACKUP_CATEGORY_BY_TOP = Object.freeze({
     'vectors': 'media',
     'settings.json': 'settings',
     'secrets.json': 'settings',
+    'entity-date-added.json': 'settings',
+    'entity-last-chat.json': 'settings',
     'worlds': 'settings',
     'OpenAI Settings': 'settings',
     'KoboldAI Settings': 'settings',
@@ -74,7 +85,10 @@ export function getBackupCategoryForPath(relPath) {
         : 'settings';
 }
 
+export const getSyncCategoryForPath = getBackupCategoryForPath;
+
 export const DEVICE_LOCAL_TOP_SETTINGS_KEYS = Object.freeze(new Set([
+    '_version',
     'active_character',
     'active_group',
     'active_conversation',
@@ -136,7 +150,11 @@ export const SYNC_DIRS = Object.freeze([
     'conversations',
 ]);
 
-export const SYNC_FILES = Object.freeze(['settings.json']);
+export const SYNC_FILES = Object.freeze([
+    'settings.json',
+    'entity-date-added.json',
+    'entity-last-chat.json',
+]);
 export const OPT_IN_FILES = Object.freeze(['secrets.json']);
 export const HEAVY_OPTIONAL_DIRS = Object.freeze(new Set(['vectors']));
 
@@ -161,6 +179,8 @@ export const COMPRESSIBLE_EXTENSIONS = Object.freeze(new Set([
 export const SYNC_PRIORITY_BY_TOP = Object.freeze({
     'settings.json': 0,
     'secrets.json': 0,
+    'entity-date-added.json': 1,
+    'entity-last-chat.json': 1,
     'worlds': 1,
     'OpenAI Settings': 1,
     'KoboldAI Settings': 1,

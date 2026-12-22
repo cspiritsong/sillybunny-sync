@@ -1,9 +1,13 @@
 import { createQrSvgElement } from './qr.js';
+import { exportLibraryBundle, importLibraryBundle } from './bundle-engine.js';
 
 const SVG_NS = 'http://www.w3.org/2000/svg';
 const API_BASE = '/api/plugins/sillybunny-sync';
 const MAX_LOG_LINES = 25;
 const ACK_STORAGE_NAME = 'sbsync:lastPulledAck';
+const BUNDLE_DEVICE_ID_KEY = 'sbsync:bundleDeviceId';
+const BUNDLE_BASES_KEY = 'sbsync:bundlePeerBases';
+const BUNDLE_SETTINGS_NS = 'sillybunny_sync_bundles';
 const MODULE_LOADED_AT = Date.now();
 const POLL_INTERVAL_IDLE_MS = 2_000;
 const POLL_INTERVAL_ACTIVE_MS = 800;
@@ -279,6 +283,11 @@ export function mountSyncPanel({ container, getContext, onPluginAvailable } = {}
         creatingBackup: false,
         restoringBackup: false,
         resolvingConflictKey: null,
+        conflictPreviews: new Map(),
+        openConflictPreviewKeys: new Set(),
+        loadingConflictPreviewKeys: new Set(),
+        cancellingPeers: new Set(),
+        bundleBusy: false,
         openMorePeers: new Set(),
         reseedOpenPeers: new Set(),
         busyPeers: new Set(),
@@ -398,14 +407,42 @@ export function mountSyncPanel({ container, getContext, onPluginAvailable } = {}
     thisDeviceCard.appendChild(thisTop);
     content.appendChild(thisDeviceCard);
 
-    // 2. Plugin Unavailable Card
+    // 2. Plugin Unavailable Card + Offline File Bundle Fallback (Android APK / plugin-less mode)
     const unavailableCard = el('div', 'sbsync-card sbsync-section sbsync-hidden');
     const unavailableTitle = el('div', 'sbsync-section-title', 'Server Plugin Not Active');
     const unavailableBody = el('p', 'sbsync-muted');
     const unavailableDesktop = el('p', 'sbsync-muted');
     const retryBtn = el('button', 'sbsync-btn sbsync-btn-primary', 'Retry');
     retryBtn.type = 'button';
-    unavailableCard.append(unavailableTitle, unavailableBody, unavailableDesktop, retryBtn);
+
+    const bundleFallbackCard = el('div', 'sbsync-bundle-card');
+    bundleFallbackCard.appendChild(el('div', 'sbsync-section-title', 'Offline File Bundle (Android & No-Plugin Mode)'));
+    bundleFallbackCard.appendChild(
+        el(
+            'p',
+            'sbsync-muted',
+            'Move chats and character cards between devices as a single .zip file using SillyBunny routes. Never overwrites conflicting chats or character cards.',
+        ),
+    );
+    const bundleActionsRow = el('div', 'sbsync-row');
+    const bundleExportBtn = el('button', 'sbsync-btn sbsync-btn-primary', 'Export Bundle (.zip)');
+    bundleExportBtn.type = 'button';
+    const bundleImportBtn = el('button', 'sbsync-btn', 'Import Bundle (.zip)');
+    bundleImportBtn.type = 'button';
+    const bundleFileInput = el('input', 'sbsync-file-input sbsync-hidden');
+    bundleFileInput.type = 'file';
+    bundleFileInput.accept = '.zip,application/zip';
+    bundleFileInput.setAttribute('aria-label', 'Choose a SillyBunny Sync bundle file');
+    bundleActionsRow.append(bundleExportBtn, bundleImportBtn, bundleFileInput);
+    const bundleStatusEl = el('div', 'sbsync-bundle-summary sbsync-hidden');
+    bundleStatusEl.setAttribute('role', 'status');
+    const bundleReloadBtn = el('button', 'sbsync-btn sbsync-btn-primary sbsync-btn-sm sbsync-hidden', 'Reload Page');
+    bundleReloadBtn.type = 'button';
+    bundleReloadBtn.addEventListener('click', () => globalThis.location?.reload());
+    bundleFallbackCard.append(bundleActionsRow, bundleStatusEl, bundleReloadBtn);
+
+    const bundleFallbackHost = el('div', '');
+    unavailableCard.append(unavailableTitle, unavailableBody, unavailableDesktop, retryBtn, bundleFallbackHost);
     content.appendChild(unavailableCard);
 
     // Main panel (shown when server plugin is active)
@@ -638,7 +675,24 @@ export function mountSyncPanel({ container, getContext, onPluginAvailable } = {}
         false,
     );
 
+    const syncScopesGroup = el('div', 'sbsync-option-group');
+    syncScopesGroup.appendChild(el('div', 'sbsync-label', 'What to sync with paired devices'));
+    syncScopesGroup.appendChild(
+        el('div', 'sbsync-muted', 'Only categories enabled on both devices are transferred. Turn off media on a phone to keep it lightweight.'),
+    );
+    const syncScopeBox = el('div', 'sbsync-scope-grid');
+    const syncScopeChats = buildScopeToggle('chats', 'Chats', true);
+    const syncScopeSettings = buildScopeToggle('settings', 'Settings & Presets', true);
+    const syncScopeCharacters = buildScopeToggle('characters', 'Characters', true);
+    const syncScopeMedia = buildScopeToggle('media', 'Media & Vectors', true);
+    const syncScopeControls = [syncScopeChats, syncScopeSettings, syncScopeCharacters, syncScopeMedia];
+    for (const sc of syncScopeControls) {
+        syncScopeBox.appendChild(sc.label);
+    }
+    syncScopesGroup.appendChild(syncScopeBox);
+
     optionsBody.append(
+        syncScopesGroup,
         optAutoSync.group,
         optAutoBackup.group,
         optFilterSettings.group,
@@ -648,6 +702,13 @@ export function mountSyncPanel({ container, getContext, onPluginAvailable } = {}
     );
     optionsDetails.appendChild(optionsBody);
     mainPanel.appendChild(optionsDetails);
+
+    // 10b. Offline File Bundle (collapsed <details> for Desktop <-> Android APK transfer)
+    const bundleDetails = el('details', 'sbsync-details');
+    bundleDetails.appendChild(el('summary', '', 'Offline File Bundle (Android / Manual)'));
+    const bundleMainHost = el('div', 'sbsync-details-body');
+    bundleDetails.appendChild(bundleMainHost);
+    mainPanel.appendChild(bundleDetails);
 
     // 11. Activity Log (collapsed <details>)
     const logDetails = el('details', 'sbsync-details');
@@ -941,7 +1002,7 @@ export function mountSyncPanel({ container, getContext, onPluginAvailable } = {}
             updateNoticeText.textContent = `Synced ${count.toLocaleString()} ${count === 1 ? 'chat' : 'chats'} from ${peerName} — refresh this tab to see the latest messages.`;
             reloadPageBtn.textContent = 'Refresh Tab';
         } else {
-            updateNoticeText.textContent = `PLEASE RESTART CLIENT AFTER SYNC! Updated ${count.toLocaleString()} ${count === 1 ? 'file' : 'files'} (${peerName}) — restart SillyBunny and refresh this tab so all characters, chats, and settings load cleanly.`;
+            updateNoticeText.textContent = `Updated ${count.toLocaleString()} ${count === 1 ? 'file' : 'files'} from ${peerName} — restart SillyBunny and refresh this tab so all changes load cleanly.`;
             reloadPageBtn.textContent = 'Reload Page';
         }
         updateNotice.classList.remove('sbsync-hidden');
@@ -1046,9 +1107,38 @@ export function mountSyncPanel({ container, getContext, onPluginAvailable } = {}
                         ? 'Sending files...'
                         : 'Finishing up...'));
             const top = el('div', 'sbsync-progress-top');
+            const topRight = el('div', 'sbsync-row');
+            topRight.appendChild(el('span', 'sbsync-mono', job.total > 0 ? `${pct}%` : '...'));
+            if (job.peerId) {
+                const isCancelling = state.cancellingPeers.has(job.peerId);
+                const cancelSyncBtn = el(
+                    'button',
+                    'sbsync-btn sbsync-btn-sm sbsync-btn-cancel',
+                    isCancelling ? 'Cancelling...' : 'Cancel',
+                );
+                cancelSyncBtn.type = 'button';
+                cancelSyncBtn.disabled = isCancelling;
+                cancelSyncBtn.addEventListener('click', async () => {
+                    state.cancellingPeers.add(job.peerId);
+                    renderPeers(state.status);
+                    try {
+                        await apiFetch('POST', '/sync/cancel', { peerId: job.peerId });
+                        appendLog(`Cancelling sync with ${peerName}...`, 'warn');
+                        await refresh({ silent: true });
+                    } catch (err) {
+                        appendLog(`Cancel failed: ${err.message}`, 'error');
+                    } finally {
+                        state.cancellingPeers.delete(job.peerId);
+                        if (!state.destroyed) {
+                            renderPeers(state.status);
+                        }
+                    }
+                });
+                topRight.appendChild(cancelSyncBtn);
+            }
             top.append(
                 el('span', '', phaseLabel),
-                el('span', 'sbsync-mono', job.total > 0 ? `${pct}%` : '...'),
+                topRight,
             );
             const track = el('div', 'sbsync-progress-track');
             const fill = el('div', 'sbsync-progress-fill');
@@ -1151,10 +1241,10 @@ export function mountSyncPanel({ container, getContext, onPluginAvailable } = {}
             if (changedLocal || changedRemote) {
                 const restartBanner = el('div', 'sbsync-banner sbsync-banner-warn sbsync-restart-callout');
                 const targetText = changedLocal && changedRemote
-                    ? `PLEASE RESTART BOTH SILLYBUNNY CLIENTS AFTER SYNC (this device and ${peerName}) so all characters, chats, and settings load cleanly.`
+                    ? `Restart SillyBunny on this device and ${peerName} so all synced characters, chats, and settings load cleanly.`
                     : (changedLocal
-                        ? 'PLEASE RESTART CLIENT AFTER SYNC! Restart SillyBunny and refresh this tab so all synced characters, chats, and settings load cleanly.'
-                        : `PLEASE RESTART ${peerName.toUpperCase()} CLIENT AFTER SYNC! Restart SillyBunny on ${peerName} so the synced files load cleanly there.`);
+                        ? 'Restart SillyBunny and refresh this tab so synced characters, chats, and settings load cleanly.'
+                        : `Restart SillyBunny on ${peerName} so the synced files load cleanly there.`);
                 restartBanner.appendChild(el('span', 'sbsync-restart-text', targetText));
                 if (changedLocal) {
                     const reloadNowBtn = el('button', 'sbsync-btn sbsync-btn-primary sbsync-btn-sm', 'Reload Page');
@@ -1165,6 +1255,10 @@ export function mountSyncPanel({ container, getContext, onPluginAvailable } = {}
                 wrap.appendChild(restartBanner);
             }
             return wrap;
+        }
+
+        if (job.status === 'cancelled') {
+            return el('div', 'sbsync-banner sbsync-banner-warn', 'Sync cancelled.');
         }
 
         if (job.status === 'error') {
@@ -1553,6 +1647,39 @@ export function mountSyncPanel({ container, getContext, onPluginAvailable } = {}
         }
     }
 
+    function renderDiffColumn(headingText, side, kind) {
+        const col = el('div', 'sbsync-diff-col');
+        col.appendChild(el('div', 'sbsync-diff-heading', headingText));
+        if (!side || !side.exists) {
+            col.appendChild(el('div', 'sbsync-diff-meta', 'File not present on disk.'));
+            return col;
+        }
+        const metaBits = [formatBytes(side.size || 0)];
+        if (kind === 'chat' && typeof side.messageCount === 'number') {
+            metaBits.push(`${side.messageCount.toLocaleString()} ${side.messageCount === 1 ? 'message' : 'messages'}`);
+        }
+        if (side.mtimeMs) {
+            metaBits.push(new Date(side.mtimeMs).toLocaleString());
+        }
+        col.appendChild(el('div', 'sbsync-diff-meta', metaBits.join(' · ')));
+        if (side.truncated) {
+            col.appendChild(el('div', 'sbsync-diff-meta', 'Chat file too large for inline preview.'));
+            return col;
+        }
+        if (kind === 'chat' && Array.isArray(side.tailMessages) && side.tailMessages.length > 0) {
+            for (const msg of side.tailMessages) {
+                const msgBox = el('div', 'sbsync-diff-msg');
+                const who = el('div', 'sbsync-diff-meta', msg.sendDate ? `${msg.name} · ${msg.sendDate}` : msg.name);
+                const text = el('div', '', msg.snippet || '(empty message)');
+                msgBox.append(who, text);
+                col.appendChild(msgBox);
+            }
+        } else if (kind === 'chat') {
+            col.appendChild(el('div', 'sbsync-diff-meta', 'No messages found in file.'));
+        }
+        return col;
+    }
+
     function renderConflicts(conflicts) {
         clearNode(conflictsList);
         if (!Array.isArray(conflicts) || conflicts.length === 0) {
@@ -1564,6 +1691,8 @@ export function mountSyncPanel({ container, getContext, onPluginAvailable } = {}
             const box = el('div', 'sbsync-subbox');
             const itemKey = `${item.path}|${item.savedPath || ''}`;
             const isBusy = state.resolvingConflictKey === itemKey;
+            const isPreviewOpen = state.openConflictPreviewKeys.has(itemKey);
+            const isPreviewLoading = state.loadingConflictPreviewKeys.has(itemKey);
             box.appendChild(el('div', 'sbsync-peer-name sbsync-mono', item.path || '(unknown file)'));
             const saved = item.savedPath || item.remoteSavedPath || '';
             const detailLine = saved
@@ -1576,12 +1705,15 @@ export function mountSyncPanel({ container, getContext, onPluginAvailable } = {}
                 state.resolvingConflictKey = itemKey;
                 renderConflicts(state.status?.conflicts || []);
                 try {
-                    await apiFetch('POST', '/conflicts/resolve', {
+                    const res = await apiFetch('POST', '/conflicts/resolve', {
                         path: item.path,
                         savedPath: item.savedPath || null,
                         resolution,
                     });
-                    appendLog(`Resolved conflict on ${item.path} (${resolution}).`, 'success');
+                    state.conflictPreviews.delete(itemKey);
+                    state.openConflictPreviewKeys.delete(itemKey);
+                    const suffix = res?.keptCopyPath ? ` — saved copy as ${res.keptCopyPath}` : '';
+                    appendLog(`Resolved conflict on ${item.path} (${resolution})${suffix}.`, 'success');
                     await refresh({ silent: true });
                 } catch (err) {
                     appendLog(`Conflict resolve failed: ${err.message}`, 'error');
@@ -1592,6 +1724,44 @@ export function mountSyncPanel({ container, getContext, onPluginAvailable } = {}
                     }
                 }
             };
+
+            if (item.savedPath) {
+                const compareBtn = el(
+                    'button',
+                    'sbsync-btn sbsync-btn-sm',
+                    isPreviewLoading ? 'Loading...' : (isPreviewOpen ? 'Hide Diff' : 'Compare'),
+                );
+                compareBtn.type = 'button';
+                compareBtn.disabled = isBusy || isPreviewLoading;
+                compareBtn.addEventListener('click', async () => {
+                    if (state.openConflictPreviewKeys.has(itemKey)) {
+                        state.openConflictPreviewKeys.delete(itemKey);
+                        renderConflicts(state.status?.conflicts || []);
+                        return;
+                    }
+                    state.openConflictPreviewKeys.add(itemKey);
+                    if (!state.conflictPreviews.has(itemKey)) {
+                        state.loadingConflictPreviewKeys.add(itemKey);
+                        renderConflicts(state.status?.conflicts || []);
+                        try {
+                            const preview = await apiFetch('POST', '/conflicts/preview', {
+                                path: item.path,
+                                savedPath: item.savedPath,
+                            });
+                            state.conflictPreviews.set(itemKey, preview);
+                        } catch (err) {
+                            state.openConflictPreviewKeys.delete(itemKey);
+                            appendLog(`Could not load conflict preview: ${err.message}`, 'error');
+                        } finally {
+                            state.loadingConflictPreviewKeys.delete(itemKey);
+                        }
+                    }
+                    if (!state.destroyed) {
+                        renderConflicts(state.status?.conflicts || []);
+                    }
+                });
+                actions.appendChild(compareBtn);
+            }
 
             const keepLocalBtn = el('button', 'sbsync-btn sbsync-btn-sm', 'Keep Mine');
             keepLocalBtn.type = 'button';
@@ -1605,14 +1775,30 @@ export function mountSyncPanel({ container, getContext, onPluginAvailable } = {}
                 keepRemoteBtn.disabled = isBusy;
                 keepRemoteBtn.addEventListener('click', () => resolve('keep-remote'));
                 actions.appendChild(keepRemoteBtn);
+
+                if (typeof item.path === 'string' && item.path.includes('/')) {
+                    const keepBothBtn = el('button', 'sbsync-btn sbsync-btn-sm', 'Keep Both');
+                    keepBothBtn.type = 'button';
+                    keepBothBtn.disabled = isBusy;
+                    keepBothBtn.addEventListener('click', () => resolve('keep-both'));
+                    actions.appendChild(keepBothBtn);
+                }
             }
-            const keepBothBtn = el('button', 'sbsync-btn sbsync-btn-sm', 'Keep Both');
-            keepBothBtn.type = 'button';
-            keepBothBtn.disabled = isBusy;
-            keepBothBtn.addEventListener('click', () => resolve('keep-both'));
-            actions.appendChild(keepBothBtn);
 
             box.appendChild(actions);
+
+            if (isPreviewOpen && state.conflictPreviews.has(itemKey)) {
+                const preview = state.conflictPreviews.get(itemKey);
+                const previewWrap = el('div', 'sbsync-diff-preview');
+                const grid = el('div', 'sbsync-diff-grid');
+                grid.append(
+                    renderDiffColumn('Mine (This device)', preview.local, preview.kind),
+                    renderDiffColumn('Theirs (Incoming)', preview.remote, preview.kind),
+                );
+                previewWrap.appendChild(grid);
+                box.appendChild(previewWrap);
+            }
+
             conflictsList.appendChild(box);
         }
     }
@@ -1789,6 +1975,10 @@ export function mountSyncPanel({ container, getContext, onPluginAvailable } = {}
         state.status = status;
         unavailableCard.classList.add('sbsync-hidden');
         mainPanel.classList.remove('sbsync-hidden');
+        if (bundleFallbackCard.parentNode !== bundleMainHost) {
+            bundleMainHost.appendChild(bundleFallbackCard);
+        }
+        bundleFallbackCard.classList.remove('sbsync-hidden');
 
         clearNode(thisAvatar);
         thisAvatar.appendChild(createDeviceIconSvg(status.formFactor));
@@ -1842,6 +2032,7 @@ export function mountSyncPanel({ container, getContext, onPluginAvailable } = {}
             optDeletes.input.checked = Boolean(status.settings.propagateDeletes);
 
             const scopes = status.settings.backupScopes || { chats: true, settings: true, characters: true, media: false };
+            const syncScopes = status.settings.syncScopes || { chats: true, settings: true, characters: true, media: true };
             const breakdown = status.backupBreakdown || null;
             let estBytes = 0;
             for (const sc of scopeControls) {
@@ -1852,6 +2043,15 @@ export function mountSyncPanel({ container, getContext, onPluginAvailable } = {}
                     if (sc.input.checked) {
                         estBytes += info.bytes;
                     }
+                } else {
+                    sc.sizeSpan.textContent = '';
+                }
+            }
+            for (const sc of syncScopeControls) {
+                sc.input.checked = syncScopes[sc.key] !== false;
+                const info = breakdown?.[sc.key];
+                if (info) {
+                    sc.sizeSpan.textContent = info.bytes > 0 ? `(${formatBytes(info.bytes)})` : '(empty)';
                 } else {
                     sc.sizeSpan.textContent = '';
                 }
@@ -1892,12 +2092,17 @@ export function mountSyncPanel({ container, getContext, onPluginAvailable } = {}
             unavailableTitle.textContent = 'Access Restricted';
             unavailableBody.textContent = err.message || 'This account does not have permission to use SillyBunny Sync.';
             unavailableDesktop.textContent = '';
+            bundleFallbackCard.classList.add('sbsync-hidden');
             return;
         }
 
-        unavailableTitle.textContent = 'Server Plugin Not Active';
-        unavailableBody.textContent = 'SillyBunny Sync needs its zero-dependency server plugin running to discover and sync with other devices.';
-        unavailableDesktop.textContent = 'Install the plugin in plugins/sillybunny-sync, set enableServerPlugins: true in config.yaml, and restart SillyBunny.';
+        unavailableTitle.textContent = 'Live Wi-Fi Sync Plugin Not Active';
+        unavailableBody.textContent = 'On desktop/Docker/Termux, run "node scripts/install-plugin.mjs" inside the extension folder (or enable server plugins in config.yaml) and restart SillyBunny for automatic Wi-Fi sync.';
+        unavailableDesktop.textContent = 'On Android APK (or without the server plugin), use Offline File Bundle below to export and merge chats & character cards directly.';
+        if (bundleFallbackCard.parentNode !== bundleFallbackHost) {
+            bundleFallbackHost.appendChild(bundleFallbackCard);
+        }
+        bundleFallbackCard.classList.remove('sbsync-hidden');
     }
 
     async function refresh({ silent = false } = {}) {
@@ -2249,6 +2454,184 @@ export function mountSyncPanel({ container, getContext, onPluginAvailable } = {}
             copyText(state.createdInvite.inviteUri, 'pairing link');
         }
     });
+
+    function getOrCreateLocalBundleDeviceId() {
+        try {
+            const existing = globalThis.localStorage?.getItem(BUNDLE_DEVICE_ID_KEY);
+            if (existing && /^[0-9a-zA-Z_-]{8,64}$/.test(existing)) {
+                return existing;
+            }
+            const generated = `sb-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`;
+            globalThis.localStorage?.setItem(BUNDLE_DEVICE_ID_KEY, generated);
+            return generated;
+        } catch {
+            return `sb-${Date.now().toString(36)}`;
+        }
+    }
+
+    function createLocalBundleBaseStore() {
+        return {
+            get(peerId) {
+                const ctx = resolveContext();
+                const extStore = ctx?.extensionSettings?.[BUNDLE_SETTINGS_NS];
+                if (extStore && typeof extStore === 'object' && extStore[peerId]) {
+                    return extStore[peerId];
+                }
+                try {
+                    const raw = globalThis.localStorage?.getItem(BUNDLE_BASES_KEY);
+                    if (raw) {
+                        const parsed = JSON.parse(raw);
+                        if (parsed && typeof parsed === 'object' && parsed[peerId]) {
+                            return parsed[peerId];
+                        }
+                    }
+                } catch {
+                    // Ignore storage read errors
+                }
+                return null;
+            },
+            set(peerId, manifestObj) {
+                const ctx = resolveContext();
+                if (ctx && ctx.extensionSettings && typeof ctx.extensionSettings === 'object') {
+                    if (!ctx.extensionSettings[BUNDLE_SETTINGS_NS] || typeof ctx.extensionSettings[BUNDLE_SETTINGS_NS] !== 'object') {
+                        ctx.extensionSettings[BUNDLE_SETTINGS_NS] = {};
+                    }
+                    ctx.extensionSettings[BUNDLE_SETTINGS_NS][peerId] = manifestObj;
+                    ctx.saveSettingsDebounced?.();
+                }
+                try {
+                    const raw = globalThis.localStorage?.getItem(BUNDLE_BASES_KEY);
+                    const parsed = raw ? JSON.parse(raw) : {};
+                    const next = (parsed && typeof parsed === 'object') ? parsed : {};
+                    next[peerId] = manifestObj;
+                    globalThis.localStorage?.setItem(BUNDLE_BASES_KEY, JSON.stringify(next));
+                } catch {
+                    // Ignore storage write errors
+                }
+            },
+        };
+    }
+
+    function setBundleStatus(message, showReload = false) {
+        bundleStatusEl.textContent = message;
+        bundleStatusEl.classList.remove('sbsync-hidden');
+        if (showReload) {
+            bundleReloadBtn.classList.remove('sbsync-hidden');
+        } else {
+            bundleReloadBtn.classList.add('sbsync-hidden');
+        }
+    }
+
+    bundleExportBtn.addEventListener('click', async () => {
+        if (state.bundleBusy) {
+            return;
+        }
+        state.bundleBusy = true;
+        bundleExportBtn.disabled = true;
+        bundleImportBtn.disabled = true;
+        setBundleStatus('Exporting characters and chats...');
+        try {
+            const res = await exportLibraryBundle({
+                getHeaders: getAuthHeaders,
+                zipLib: globalThis.JSZip || null,
+                sourceDeviceId: getOrCreateLocalBundleDeviceId(),
+                sourceDeviceName: 'SillyBunny Device',
+                onProgress: (evt) => {
+                    if (evt?.phase === 'exporting-card' && evt.avatar) {
+                        setBundleStatus(`Exporting ${evt.avatar} (${(evt.index || 0) + 1}/${evt.total || 1})...`);
+                    }
+                },
+            });
+            const blob = new Blob([res.bytes], { type: 'application/zip' });
+            const url = URL.createObjectURL(blob);
+            const anchor = document.createElement('a');
+            const stamp = new Date().toISOString().slice(0, 10);
+            anchor.href = url;
+            anchor.download = `sillybunny-sync-${stamp}.zip`;
+            document.body.appendChild(anchor);
+            anchor.click();
+            anchor.remove();
+            setTimeout(() => URL.revokeObjectURL(url), 5_000);
+            setBundleStatus(
+                `Exported ${res.summary.cardsCount} ${res.summary.cardsCount === 1 ? 'character' : 'characters'} and ${res.summary.chatsCount} ${res.summary.chatsCount === 1 ? 'chat' : 'chats'} (${formatBytes(res.summary.totalBytes)}).`,
+            );
+        } catch (err) {
+            setBundleStatus(`Export failed: ${err?.message || 'Unknown error'}`);
+        } finally {
+            state.bundleBusy = false;
+            if (!state.destroyed) {
+                bundleExportBtn.disabled = false;
+                bundleImportBtn.disabled = false;
+            }
+        }
+    });
+
+    bundleImportBtn.addEventListener('click', () => {
+        if (state.bundleBusy) {
+            return;
+        }
+        bundleFileInput.value = '';
+        bundleFileInput.click();
+    });
+
+    bundleFileInput.addEventListener('change', async () => {
+        const file = bundleFileInput.files?.[0];
+        if (!file || state.bundleBusy) {
+            return;
+        }
+        state.bundleBusy = true;
+        bundleExportBtn.disabled = true;
+        bundleImportBtn.disabled = true;
+        setBundleStatus(`Validating ${file.name}...`);
+        try {
+            const buf = new Uint8Array(await file.arrayBuffer());
+            const summary = await importLibraryBundle(buf, {
+                getHeaders: getAuthHeaders,
+                zipLib: globalThis.JSZip || null,
+                peerBaseStore: createLocalBundleBaseStore(),
+                onProgress: (evt) => {
+                    if (evt?.phase === 'validating-bundle') {
+                        setBundleStatus(`Checking bundle integrity (${file.name})...`);
+                    } else if (evt?.phase === 'importing-card' || evt?.phase === 'importing-cards') {
+                        setBundleStatus('Importing new character cards...');
+                    } else if (evt?.phase === 'importing-chat' || evt?.phase === 'importing-chats') {
+                        setBundleStatus('Merging chats...');
+                    }
+                },
+            });
+            const bits = [];
+            if (summary.cardsAdded > 0) bits.push(`${summary.cardsAdded} new character${summary.cardsAdded === 1 ? '' : 's'}`);
+            if (summary.chatsImported > 0) bits.push(`${summary.chatsImported} new chat${summary.chatsImported === 1 ? '' : 's'}`);
+            if (summary.chatsFastForwarded > 0) bits.push(`${summary.chatsFastForwarded} updated`);
+            if (summary.chatsIdentical > 0) bits.push(`${summary.chatsIdentical} identical`);
+            if (summary.chatsKeptBoth > 0) bits.push(`${summary.chatsKeptBoth} kept both`);
+            if (summary.cardsConflicted?.length > 0) bits.push(`${summary.cardsConflicted.length} card conflict${summary.cardsConflicted.length === 1 ? '' : 's'} skipped`);
+            if (summary.errors?.length > 0) bits.push(`${summary.errors.length} error${summary.errors.length === 1 ? '' : 's'}`);
+            const changed = (summary.cardsAdded || 0) + (summary.chatsImported || 0) + (summary.chatsFastForwarded || 0) + (summary.chatsKeptBoth || 0);
+            setBundleStatus(
+                bits.length > 0 ? `Bundle imported: ${bits.join(', ')}.` : 'Bundle imported: already up to date.',
+                changed > 0,
+            );
+        } catch (err) {
+            setBundleStatus(`Import failed: ${err?.message || 'Corrupt or invalid bundle'}`);
+        } finally {
+            state.bundleBusy = false;
+            bundleFileInput.value = '';
+            if (!state.destroyed) {
+                bundleExportBtn.disabled = false;
+                bundleImportBtn.disabled = false;
+            }
+        }
+    });
+
+    for (const sc of syncScopeControls) {
+        sc.input.addEventListener('change', () => {
+            updateSetting(
+                { syncScopes: { [sc.key]: sc.input.checked } },
+                `syncScopes.${sc.key}=${sc.input.checked}`,
+            );
+        });
+    }
 
     optAutoSync.input.addEventListener('change', () => {
         updateSetting({ autoSync: optAutoSync.input.checked }, `autoSync=${optAutoSync.input.checked}`);

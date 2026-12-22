@@ -1,4 +1,5 @@
 import crypto from 'node:crypto';
+import fs from 'node:fs';
 import http from 'node:http';
 import path from 'node:path';
 import { promisify } from 'node:util';
@@ -7,6 +8,8 @@ import {
     PROTOCOL_VERSION,
     DEFAULT_SYNC_PORT,
     MAX_FILE_BYTES,
+    MAX_CHUNKED_FILE_BYTES,
+    BLOB_CHUNK_BYTES,
     PAIR_TTL_MS,
     PAIR_MAX_ATTEMPTS,
     RPC_MAX_SKEW_MS,
@@ -36,7 +39,12 @@ import {
     validateHost,
     validatePort,
 } from './crypto.js';
-import { isAllowedRelPath } from './store.js';
+import {
+    isAllowedRelPath,
+    normalizeSyncScopes,
+    intersectSyncScopes,
+    resolveSafePath,
+} from './store.js';
 import {
     normalizeVC,
     incrementVC,
@@ -44,7 +52,9 @@ import {
     compareVC,
     isEmptyVC,
 } from './version-vector.js';
+import { areChatsSemanticallyEqual } from './chat-normalize.js';
 
+const fsp = fs.promises;
 const gzipAsync = promisify(zlib.gzip);
 const gunzipAsync = promisify(zlib.gunzip);
 
@@ -58,9 +68,11 @@ const PAIR_REQUEST_RATE_LIMIT = 10;
 const PAIR_REQUEST_RATE_WINDOW_MS = 60_000;
 const PAIR_REQUEST_PICKUP_GRACE_MS = 30_000;
 const PAIR_REQUEST_MAX_STORED = 20;
+const CHUNK_UPLOAD_TTL_MS = 10 * 60 * 1000;
+const MAX_ACTIVE_CHUNK_UPLOADS = 16;
 const SHA256_HEX_RE = /^[0-9a-f]{64}$/i;
 const CONTROL_CHARS_GLOBAL_RE = /[\x00-\x1f\x7f]/g;
-const SERVER_CAPABILITIES = Object.freeze(['blob-v1', 'gzip', 'pair-request-v1']);
+const SERVER_CAPABILITIES = Object.freeze(['blob-v1', 'gzip', 'pair-request-v1', 'chunked-v1']);
 
 function cleanLabel(raw, maxLen = 48) {
     if (typeof raw !== 'string') {
@@ -254,8 +266,33 @@ export class PeerServer {
         this._pairRequestTimestamps = [];
         this._incomingPushedPaths = new Map();
         this._incomingSnapshots = new Map();
+        this._chunkUploads = new Map();
+        this._chunkPruneTimer = null;
         this.nonceCache = createNonceCache(MAX_NONCE_CACHE, RPC_MAX_SKEW_MS * 2);
         this._mutationChain = Promise.resolve();
+    }
+
+    async _cleanupChunkUpload(uploadId) {
+        const rec = this._chunkUploads.get(uploadId);
+        if (!rec) {
+            return;
+        }
+        this._chunkUploads.delete(uploadId);
+        if (rec.fh) {
+            await rec.fh.close().catch(() => {});
+            rec.fh = null;
+        }
+        if (rec.tmpPath && !rec.committed) {
+            await fsp.unlink(rec.tmpPath).catch(() => {});
+        }
+    }
+
+    async _pruneStaleChunkUploads(now = Date.now()) {
+        for (const [uploadId, rec] of this._chunkUploads.entries()) {
+            if (!rec || (now - rec.updatedAt) > CHUNK_UPLOAD_TTL_MS) {
+                await this._cleanupChunkUpload(uploadId);
+            }
+        }
     }
 
     _getOrBeginIncomingSnapshot(remoteDeviceId, strategy = 'incoming') {
@@ -338,11 +375,12 @@ export class PeerServer {
         return run;
     }
 
-    async _reconcileSinglePath(relPath, { includeSecrets, filterDeviceSettings, skipVectors = false, identity, deferStateFlush = false }) {
+    async _reconcileSinglePath(relPath, { includeSecrets, filterDeviceSettings, skipVectors = false, syncScopes = null, identity, deferStateFlush = false }) {
         const currentHash = await this.store.getFileHashIfExists(relPath, {
             includeSecrets,
             filterDeviceSettings,
             skipVectors,
+            syncScopes,
         });
         let currentEntry = this.store.getEntry(relPath);
 
@@ -400,10 +438,25 @@ export class PeerServer {
         });
 
         this.server = server;
+        if (!this._chunkPruneTimer) {
+            this._chunkPruneTimer = setInterval(() => {
+                this._pruneStaleChunkUploads().catch(() => {});
+            }, 60_000);
+            if (typeof this._chunkPruneTimer.unref === 'function') {
+                this._chunkPruneTimer.unref();
+            }
+        }
         return this.getAddress();
     }
 
     async stop() {
+        if (this._chunkPruneTimer) {
+            clearInterval(this._chunkPruneTimer);
+            this._chunkPruneTimer = null;
+        }
+        for (const uploadId of Array.from(this._chunkUploads.keys())) {
+            await this._cleanupChunkUpload(uploadId);
+        }
         if (typeof this.store.flushPendingState === 'function') {
             try {
                 await this.store.flushPendingState({ force: true });
@@ -1177,6 +1230,7 @@ export class PeerServer {
         effectiveIncludeSecrets,
         effectiveFilterSettings,
         effectiveSkipVectors,
+        effectiveSyncScopes = null,
         deferStateFlush,
     }) {
         return this._withMutationLock(async () => {
@@ -1187,6 +1241,7 @@ export class PeerServer {
                     includeSecrets: effectiveIncludeSecrets,
                     filterDeviceSettings: effectiveFilterSettings,
                     skipVectors: effectiveSkipVectors,
+                    syncScopes: effectiveSyncScopes,
                     identity,
                     deferStateFlush,
                 }));
@@ -1219,6 +1274,44 @@ export class PeerServer {
                 if (currentHash && currentHash !== expectedSha) {
                     const cmp = currentEntry ? compareVC(incomingVc, currentEntry.vc) : 'concurrent';
                     if (isEmptyVC(incomingVc) || cmp !== 'dominates') {
+                        // Align disk bytes when only SillyBunny's rotated integrity slug differs so both peers converge to identical SHA-256.
+                        if (relPath.toLowerCase().endsWith('.jsonl')) {
+                            try {
+                                const currentRaw = await this.store.readFileRawSafe(relPath, {
+                                    includeSecrets: effectiveIncludeSecrets,
+                                    filterDeviceSettings: effectiveFilterSettings,
+                                    skipVectors: effectiveSkipVectors,
+                                    syncScopes: effectiveSyncScopes,
+                                });
+                                if (areChatsSemanticallyEqual(currentRaw.buffer, buf)) {
+                                    const mergedVc = mergeVC(currentEntry?.vc || {}, incomingVc);
+                                    const aligned = await this.store.writeFileAtomic(relPath, buf, {
+                                        expectedSha256: expectedSha,
+                                        mtimeMs,
+                                        includeSecrets: effectiveIncludeSecrets,
+                                        filterDeviceSettings: effectiveFilterSettings,
+                                        skipVectors: effectiveSkipVectors,
+                                        syncScopes: effectiveSyncScopes,
+                                        backupExisting: false,
+                                        backupSnapshot: null,
+                                        deferStateFlush,
+                                        vc: isEmptyVC(mergedVc) ? incrementVC({}, remoteDeviceId) : mergedVc,
+                                        updatedBy: remoteDeviceId,
+                                    });
+                                    return {
+                                        statusCode: 200,
+                                        body: {
+                                            ok: true,
+                                            mode: 'written',
+                                            sha256: expectedSha,
+                                            vc: aligned.entry.vc,
+                                        },
+                                    };
+                                }
+                            } catch {
+                                // Fall through to safe conflict copy if unreadable
+                            }
+                        }
                         try {
                             const savedPath = await this.store.saveConflictCopy(relPath, buf, {
                                 remoteDeviceId: conflictAuthor,
@@ -1285,6 +1378,7 @@ export class PeerServer {
                     includeSecrets: effectiveIncludeSecrets,
                     filterDeviceSettings: effectiveFilterSettings,
                     skipVectors: effectiveSkipVectors,
+                    syncScopes: effectiveSyncScopes,
                     backupExisting: Boolean(currentHash) || forceOverwrite,
                     backupSnapshot: incomingSnap,
                     deferStateFlush,
@@ -1314,13 +1408,14 @@ export class PeerServer {
             (meta.filterDeviceSettings ?? true) && localSettings.filterDeviceSettings,
         );
         const effectiveSkipVectors = Boolean(meta.skipVectors || localSettings.skipVectors);
+        const effectiveSyncScopes = intersectSyncScopes(localSettings.syncScopes, meta.syncScopes);
         const op = meta.op;
 
         if (op === 'getBlob') {
             if (typeof meta.path !== 'string' || !meta.path) {
                 return { statusCode: 400, meta: { ok: false, error: 'Missing file path' } };
             }
-            if (!isAllowedRelPath(meta.path, { includeSecrets: effectiveIncludeSecrets, skipVectors: effectiveSkipVectors })) {
+            if (!isAllowedRelPath(meta.path, { includeSecrets: effectiveIncludeSecrets, skipVectors: effectiveSkipVectors, syncScopes: effectiveSyncScopes })) {
                 return { statusCode: 403, meta: { ok: false, error: 'Path not allowed' } };
             }
             try {
@@ -1328,6 +1423,7 @@ export class PeerServer {
                     includeSecrets: effectiveIncludeSecrets,
                     filterDeviceSettings: effectiveFilterSettings,
                     skipVectors: effectiveSkipVectors,
+                    syncScopes: effectiveSyncScopes,
                 });
                 let entry = this.store.getEntry(meta.path);
                 if (!entry || entry.deleted || entry.sha256 !== file.sha256 || isEmptyVC(entry.vc)) {
@@ -1391,7 +1487,7 @@ export class PeerServer {
             ) {
                 return { statusCode: 400, meta: { ok: false, error: 'Invalid putBlob parameters' } };
             }
-            if (!isAllowedRelPath(meta.path, { includeSecrets: effectiveIncludeSecrets, skipVectors: effectiveSkipVectors })) {
+            if (!isAllowedRelPath(meta.path, { includeSecrets: effectiveIncludeSecrets, skipVectors: effectiveSkipVectors, syncScopes: effectiveSyncScopes })) {
                 return { statusCode: 403, meta: { ok: false, error: 'Path not allowed' } };
             }
 
@@ -1433,12 +1529,294 @@ export class PeerServer {
                 effectiveIncludeSecrets,
                 effectiveFilterSettings,
                 effectiveSkipVectors,
+                effectiveSyncScopes,
                 deferStateFlush: true,
             });
             return {
                 statusCode: result.statusCode,
                 meta: result.body,
             };
+        }
+
+        if (op === 'getBlobChunk') {
+            if (typeof meta.path !== 'string' || !meta.path) {
+                return { statusCode: 400, meta: { ok: false, error: 'Missing file path' } };
+            }
+            if (!isAllowedRelPath(meta.path, { includeSecrets: effectiveIncludeSecrets, skipVectors: effectiveSkipVectors, syncScopes: effectiveSyncScopes })) {
+                return { statusCode: 403, meta: { ok: false, error: 'Path not allowed' } };
+            }
+            const offset = typeof meta.offset === 'number' && Number.isSafeInteger(meta.offset) && meta.offset >= 0
+                ? meta.offset
+                : 0;
+            const chunkLen = typeof meta.length === 'number' && Number.isSafeInteger(meta.length) && meta.length > 0
+                ? Math.min(meta.length, BLOB_CHUNK_BYTES * 2)
+                : BLOB_CHUNK_BYTES;
+            try {
+                const resChunk = await this.store.readFileChunkSafe(meta.path, {
+                    offset,
+                    length: chunkLen,
+                    includeSecrets: effectiveIncludeSecrets,
+                    skipVectors: effectiveSkipVectors,
+                    syncScopes: effectiveSyncScopes,
+                });
+                let entry = this.store.getEntry(meta.path);
+                if (!entry || entry.deleted || isEmptyVC(entry.vc)) {
+                    const hash = await this.store.getFileHashIfExists(meta.path, {
+                        includeSecrets: effectiveIncludeSecrets,
+                        filterDeviceSettings: false,
+                        skipVectors: effectiveSkipVectors,
+                        syncScopes: effectiveSyncScopes,
+                    });
+                    if (hash) {
+                        entry = await this.store.applyEntryMetadata(meta.path, {
+                            sha256: hash,
+                            deleted: false,
+                            vc: incrementVC(entry?.vc || {}, identity.deviceId),
+                            size: resChunk.totalSize,
+                            mtimeMs: resChunk.mtimeMs,
+                            updatedBy: identity.deviceId,
+                        }, { deferStateFlush: true });
+                    }
+                }
+                return {
+                    statusCode: 200,
+                    meta: {
+                        ok: true,
+                        path: meta.path,
+                        offset: resChunk.offset,
+                        totalSize: resChunk.totalSize,
+                        mtimeMs: resChunk.mtimeMs,
+                        eof: resChunk.eof,
+                        sha256: entry?.sha256 || null,
+                        vc: entry?.vc || {},
+                    },
+                    bodyBuffer: resChunk.chunk,
+                };
+            } catch (err) {
+                if (err && err.code === 'ENOENT') {
+                    return { statusCode: 404, meta: { ok: false, error: 'File not found' } };
+                }
+                return { statusCode: 403, meta: { ok: false, error: 'Unable to read chunk' } };
+            }
+        }
+
+        if (op === 'putBlobChunkStart') {
+            if (peer && peer.mode === 'send-only') {
+                return {
+                    statusCode: 403,
+                    meta: {
+                        ok: false,
+                        reason: 'peer_mode_send_only',
+                        error: 'This device is set to Master (Send Only) for this peer',
+                    },
+                };
+            }
+            await this._pruneStaleChunkUploads();
+            if (this._chunkUploads.size >= MAX_ACTIVE_CHUNK_UPLOADS) {
+                return { statusCode: 429, meta: { ok: false, error: 'Too many active chunk uploads' } };
+            }
+            if (
+                typeof meta.path !== 'string' ||
+                !meta.path ||
+                typeof meta.sha256 !== 'string' ||
+                !SHA256_HEX_RE.test(meta.sha256) ||
+                typeof meta.totalSize !== 'number' ||
+                !Number.isSafeInteger(meta.totalSize) ||
+                meta.totalSize < 0 ||
+                meta.totalSize > MAX_CHUNKED_FILE_BYTES
+            ) {
+                return { statusCode: 400, meta: { ok: false, error: 'Invalid putBlobChunkStart parameters' } };
+            }
+            if (!isAllowedRelPath(meta.path, { includeSecrets: effectiveIncludeSecrets, skipVectors: effectiveSkipVectors, syncScopes: effectiveSyncScopes })) {
+                return { statusCode: 403, meta: { ok: false, error: 'Path not allowed' } };
+            }
+            const targetAbs = resolveSafePath(this.store.dataRoot, meta.path, {
+                includeSecrets: effectiveIncludeSecrets,
+                skipVectors: effectiveSkipVectors,
+                syncScopes: effectiveSyncScopes,
+            });
+            await fsp.mkdir(path.dirname(targetAbs), { recursive: true });
+            const uploadId = crypto.randomUUID();
+            const tmpPath = path.join(path.dirname(targetAbs), `.sb-sync-chunk-${uploadId}.tmp`);
+            const fh = await fsp.open(tmpPath, 'wx', 0o600);
+            this._chunkUploads.set(uploadId, {
+                uploadId,
+                peerId: remoteDeviceId,
+                relPath: meta.path,
+                expectedSha: meta.sha256.toLowerCase(),
+                totalSize: meta.totalSize,
+                receivedBytes: 0,
+                mtimeMs: meta.mtimeMs,
+                vc: normalizeVC(meta.vc),
+                forceOverwrite: meta.forceOverwrite === true,
+                includeSecrets: effectiveIncludeSecrets,
+                skipVectors: effectiveSkipVectors,
+                syncScopes: effectiveSyncScopes,
+                tmpPath,
+                fh,
+                committed: false,
+                updatedAt: Date.now(),
+            });
+            return {
+                statusCode: 200,
+                meta: {
+                    ok: true,
+                    uploadId,
+                    chunkSize: BLOB_CHUNK_BYTES,
+                },
+            };
+        }
+
+        if (op === 'putBlobChunk') {
+            const uploadId = typeof meta.uploadId === 'string' ? meta.uploadId : '';
+            const rec = this._chunkUploads.get(uploadId);
+            if (!rec || rec.peerId !== remoteDeviceId) {
+                return { statusCode: 404, meta: { ok: false, error: 'Upload session not found' } };
+            }
+            if (typeof meta.offset !== 'number' || !Number.isSafeInteger(meta.offset) || meta.offset < 0) {
+                return { statusCode: 400, meta: { ok: false, error: 'Invalid chunk offset' } };
+            }
+            // Idempotent handling if a client retries a chunk after a dropped ACK.
+            if (meta.offset < rec.receivedBytes && (meta.offset + body.length) <= rec.receivedBytes) {
+                rec.updatedAt = Date.now();
+                return {
+                    statusCode: 200,
+                    meta: {
+                        ok: true,
+                        uploadId,
+                        receivedBytes: rec.receivedBytes,
+                        duplicate: true,
+                    },
+                };
+            }
+            if (meta.offset !== rec.receivedBytes) {
+                return { statusCode: 409, meta: { ok: false, error: 'Unexpected chunk offset', expectedOffset: rec.receivedBytes } };
+            }
+            if ((rec.receivedBytes + body.length) > rec.totalSize || (rec.receivedBytes + body.length) > MAX_CHUNKED_FILE_BYTES) {
+                await this._cleanupChunkUpload(uploadId);
+                return { statusCode: 413, meta: { ok: false, error: 'Chunk exceeds declared file size' } };
+            }
+            if (body.length > 0) {
+                await rec.fh.write(body, 0, body.length, rec.receivedBytes);
+                rec.receivedBytes += body.length;
+            }
+            rec.updatedAt = Date.now();
+            return {
+                statusCode: 200,
+                meta: {
+                    ok: true,
+                    uploadId,
+                    receivedBytes: rec.receivedBytes,
+                },
+            };
+        }
+
+        if (op === 'putBlobChunkAbort') {
+            const uploadId = typeof meta.uploadId === 'string' ? meta.uploadId : '';
+            const rec = this._chunkUploads.get(uploadId);
+            if (rec && rec.peerId === remoteDeviceId) {
+                await this._cleanupChunkUpload(uploadId);
+            }
+            return {
+                statusCode: 200,
+                meta: { ok: true, aborted: Boolean(rec && rec.peerId === remoteDeviceId) },
+            };
+        }
+
+        if (op === 'putBlobChunkCommit') {
+            const uploadId = typeof meta.uploadId === 'string' ? meta.uploadId : '';
+            const rec = this._chunkUploads.get(uploadId);
+            if (!rec || rec.peerId !== remoteDeviceId) {
+                return { statusCode: 404, meta: { ok: false, error: 'Upload session not found' } };
+            }
+            try {
+                if (rec.receivedBytes !== rec.totalSize) {
+                    throw new Error('Incomplete chunked upload');
+                }
+                await rec.fh.sync().catch(() => {});
+                await rec.fh.close();
+                rec.fh = null;
+
+                const commitRes = await this._withMutationLock(async () => {
+                    const { currentHash, currentEntry } = await this._reconcileSinglePath(rec.relPath, {
+                        includeSecrets: rec.includeSecrets,
+                        filterDeviceSettings: false,
+                        skipVectors: rec.skipVectors,
+                        syncScopes: rec.syncScopes,
+                        identity,
+                        deferStateFlush: true,
+                    });
+                    if (!rec.forceOverwrite) {
+                        const isLiveConflict = Boolean(
+                            currentHash &&
+                            currentHash !== rec.expectedSha &&
+                            (isEmptyVC(rec.vc) || !currentEntry || compareVC(rec.vc, currentEntry.vc) !== 'dominates'),
+                        );
+                        const isDeleteConflict = Boolean(
+                            !currentHash &&
+                            currentEntry &&
+                            currentEntry.deleted &&
+                            (isEmptyVC(rec.vc) || compareVC(rec.vc, currentEntry.vc) === 'dominated'),
+                        );
+                        if (isLiveConflict || isDeleteConflict) {
+                            const savedPath = await this.store.saveConflictCopyFromTempPath(rec.relPath, rec.tmpPath, {
+                                remoteDeviceId,
+                                mtimeMs: rec.mtimeMs,
+                                includeSecrets: rec.includeSecrets,
+                            });
+                            rec.committed = true;
+                            return {
+                                statusCode: 200,
+                                meta: {
+                                    ok: true,
+                                    mode: 'conflict',
+                                    savedPath,
+                                    localSha256: currentHash || null,
+                                    localVc: currentEntry?.vc || {},
+                                },
+                            };
+                        }
+                    }
+                    let finalVc = mergeVC(currentEntry?.vc || {}, rec.vc);
+                    if (isEmptyVC(finalVc)) {
+                        finalVc = incrementVC({}, remoteDeviceId);
+                    } else if (rec.forceOverwrite && currentEntry && !isEmptyVC(currentEntry.vc) && compareVC(finalVc, currentEntry.vc) !== 'dominates') {
+                        finalVc = incrementVC(finalVc, remoteDeviceId);
+                    }
+                    const incomingSnap = this._getOrBeginIncomingSnapshot(remoteDeviceId, rec.forceOverwrite ? 'seed-push' : 'incoming');
+                    const saved = await this.store.commitStagedFileAtomic(rec.relPath, rec.tmpPath, {
+                        expectedSha256: rec.expectedSha,
+                        mtimeMs: rec.mtimeMs,
+                        includeSecrets: rec.includeSecrets,
+                        skipVectors: rec.skipVectors,
+                        syncScopes: rec.syncScopes,
+                        backupExisting: Boolean(currentHash) || rec.forceOverwrite,
+                        backupSnapshot: incomingSnap,
+                        deferStateFlush: true,
+                        vc: finalVc,
+                        updatedBy: remoteDeviceId,
+                    });
+                    rec.committed = true;
+                    this._recordIncomingPushPath(remoteDeviceId, rec.relPath);
+                    return {
+                        statusCode: 200,
+                        meta: {
+                            ok: true,
+                            mode: 'written',
+                            sha256: rec.expectedSha,
+                            vc: saved.entry.vc,
+                        },
+                    };
+                });
+                return commitRes;
+            } catch (err) {
+                return {
+                    statusCode: 400,
+                    meta: { ok: false, error: err?.message || 'Chunk commit failed' },
+                };
+            } finally {
+                await this._cleanupChunkUpload(uploadId);
+            }
         }
 
         return { statusCode: 400, meta: { ok: false, error: 'Unknown blob operation' } };
@@ -1452,6 +1830,8 @@ export class PeerServer {
             (payload.filterDeviceSettings ?? true) && localSettings.filterDeviceSettings,
         );
         const effectiveSkipVectors = Boolean(payload.skipVectors || localSettings.skipVectors);
+        const effectiveSyncScopes = intersectSyncScopes(localSettings.syncScopes, payload.syncScopes);
+        const supportsChunked = Array.isArray(payload.capabilities) && payload.capabilities.includes('chunked-v1');
 
         if (op === 'ping') {
             let summary = null;
@@ -1483,6 +1863,8 @@ export class PeerServer {
                 includeSecrets: effectiveIncludeSecrets,
                 filterDeviceSettings: effectiveFilterSettings,
                 skipVectors: effectiveSkipVectors,
+                syncScopes: effectiveSyncScopes,
+                maxFileBytes: supportsChunked ? MAX_CHUNKED_FILE_BYTES : MAX_FILE_BYTES,
             });
             return {
                 statusCode: 200,
@@ -1493,6 +1875,7 @@ export class PeerServer {
                     includeSecrets: effectiveIncludeSecrets,
                     filterDeviceSettings: effectiveFilterSettings,
                     skipVectors: effectiveSkipVectors,
+                    syncScopes: effectiveSyncScopes,
                     propagateDeletes: Boolean(localSettings.propagateDeletes),
                     capabilities: SERVER_CAPABILITIES,
                     entries: manifest.entries,
@@ -1505,7 +1888,7 @@ export class PeerServer {
             if (typeof payload.path !== 'string' || !payload.path) {
                 return { statusCode: 400, body: { ok: false, error: 'Missing file path' } };
             }
-            if (!isAllowedRelPath(payload.path, { includeSecrets: effectiveIncludeSecrets, skipVectors: effectiveSkipVectors })) {
+            if (!isAllowedRelPath(payload.path, { includeSecrets: effectiveIncludeSecrets, skipVectors: effectiveSkipVectors, syncScopes: effectiveSyncScopes })) {
                 return { statusCode: 403, body: { ok: false, error: 'Path not allowed' } };
             }
             try {
@@ -1513,6 +1896,7 @@ export class PeerServer {
                     includeSecrets: effectiveIncludeSecrets,
                     filterDeviceSettings: effectiveFilterSettings,
                     skipVectors: effectiveSkipVectors,
+                    syncScopes: effectiveSyncScopes,
                 });
                 let entry = this.store.getEntry(payload.path);
                 if (!entry || entry.deleted || entry.sha256 !== file.sha256 || isEmptyVC(entry.vc)) {
@@ -1565,7 +1949,7 @@ export class PeerServer {
             ) {
                 return { statusCode: 400, body: { ok: false, error: 'Invalid putFile parameters' } };
             }
-            if (!isAllowedRelPath(payload.path, { includeSecrets: effectiveIncludeSecrets, skipVectors: effectiveSkipVectors })) {
+            if (!isAllowedRelPath(payload.path, { includeSecrets: effectiveIncludeSecrets, skipVectors: effectiveSkipVectors, syncScopes: effectiveSyncScopes })) {
                 return { statusCode: 403, body: { ok: false, error: 'Path not allowed' } };
             }
 
@@ -1602,6 +1986,7 @@ export class PeerServer {
                 effectiveIncludeSecrets,
                 effectiveFilterSettings,
                 effectiveSkipVectors,
+                effectiveSyncScopes,
                 deferStateFlush: false,
             });
         }
@@ -1620,7 +2005,7 @@ export class PeerServer {
             if (typeof payload.path !== 'string' || !payload.path) {
                 return { statusCode: 400, body: { ok: false, error: 'Invalid deleteFile parameters' } };
             }
-            if (!isAllowedRelPath(payload.path, { includeSecrets: effectiveIncludeSecrets, skipVectors: effectiveSkipVectors })) {
+            if (!isAllowedRelPath(payload.path, { includeSecrets: effectiveIncludeSecrets, skipVectors: effectiveSkipVectors, syncScopes: effectiveSyncScopes })) {
                 return { statusCode: 403, body: { ok: false, error: 'Path not allowed' } };
             }
             if (this.store.getSettings().propagateDeletes !== true) {
@@ -1647,6 +2032,7 @@ export class PeerServer {
                         includeSecrets: effectiveIncludeSecrets,
                         filterDeviceSettings: effectiveFilterSettings,
                         skipVectors: effectiveSkipVectors,
+                        syncScopes: effectiveSyncScopes,
                         identity,
                     }));
                 } catch {

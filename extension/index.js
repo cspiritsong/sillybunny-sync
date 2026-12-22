@@ -142,7 +142,7 @@ function showReloadBanner(st, status, key) {
             'sbsync-restart-text',
             isChatOnly
                 ? `Synced ${lp.paths.length.toLocaleString()} ${lp.paths.length === 1 ? 'chat' : 'chats'} from ${sourceLabel} — refresh this tab to see the latest messages.`
-                : `PLEASE RESTART CLIENT AFTER SYNC! Updated ${lp.paths.length.toLocaleString()} ${lp.paths.length === 1 ? 'file' : 'files'} (${sourceLabel}) — restart SillyBunny so all changes load cleanly.`,
+                : `Updated ${lp.paths.length.toLocaleString()} ${lp.paths.length === 1 ? 'file' : 'files'} from ${sourceLabel} — restart SillyBunny so all changes load cleanly.`,
         ),
         actions,
     );

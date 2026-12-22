@@ -23,7 +23,10 @@ const PERIODIC_TICK_MS = 10_000;
 const RESUME_DEBOUNCE_MS = 1_000;
 const INITIAL_BACKOFF_MS = 30_000;
 const SELF_WRITE_SUPPRESS_MS = 1_500;
+const MAX_DIRECTORY_WATCHERS = 512;
 const CONTROL_CHARS_GLOBAL_RE = /[\x00-\x1f\x7f]/g;
+const SYNC_DIRS_SET = new Set(SYNC_DIRS);
+const SYNC_FILES_SET = new Set(SYNC_FILES);
 
 function sanitizeReason(raw) {
     if (typeof raw !== 'string') {
@@ -121,7 +124,7 @@ export class AutoSyncController {
         this._debounceTimer = null;
         this._resumeTimer = null;
         this._peerDebounceTimers = new Map();
-        this._watchers = [];
+        this._watchers = new Map();
         this._suppressWatchUntil = 0;
     }
 
@@ -222,53 +225,147 @@ export class AutoSyncController {
         return true;
     }
 
+    _attachWatcher(targetPath, { expectFile = false, tryRecursive = false, rootWatcher = false } = {}) {
+        const resolved = path.resolve(targetPath);
+        if (this._watchers.has(resolved) || this._watchers.size >= MAX_DIRECTORY_WATCHERS) {
+            return false;
+        }
+        let stat;
+        try {
+            stat = fs.lstatSync(resolved);
+        } catch {
+            return false;
+        }
+        if (stat.isSymbolicLink()) {
+            return false;
+        }
+        if (expectFile ? !stat.isFile() : !stat.isDirectory()) {
+            return false;
+        }
+
+        const onEvent = (_eventType, filename) => {
+            if (!this.running) {
+                return;
+            }
+            const cleanName = typeof filename === 'string' ? filename : '';
+            if (rootWatcher) {
+                if (!cleanName) {
+                    return;
+                }
+                const top = cleanName.replace(/\\/g, '/').split('/').filter(Boolean)[0] || '';
+                if (!SYNC_DIRS_SET.has(top) && !SYNC_FILES_SET.has(top)) {
+                    return;
+                }
+                if (SYNC_DIRS_SET.has(top)) {
+                    this._watchDirectoryTree(path.join(resolved, top));
+                } else if (SYNC_FILES_SET.has(top)) {
+                    this._attachWatcher(path.join(resolved, top), { expectFile: true });
+                }
+            } else {
+                if (shouldIgnoreWatchedFilename(cleanName)) {
+                    return;
+                }
+                // Dynamically watch newly created subdirectories (e.g. chats/<NewCharacter>/) on non-recursive platforms.
+                if (!expectFile && !tryRecursive && cleanName) {
+                    const childPath = path.join(resolved, cleanName);
+                    if (!this._watchers.has(path.resolve(childPath))) {
+                        try {
+                            const childStat = fs.lstatSync(childPath);
+                            if (!childStat.isSymbolicLink() && childStat.isDirectory()) {
+                                this._watchDirectoryTree(childPath);
+                            }
+                        } catch {
+                            // File removed or transient rename
+                        }
+                    }
+                }
+            }
+            if (this._runningPeers.size > 0 || Date.now() < this._suppressWatchUntil) {
+                return;
+            }
+            this.notifyLocalChange();
+        };
+
+        let usedRecursive = false;
+        const onWatcherError = (watcher) => {
+            if (this._watchers.get(resolved) === watcher) {
+                this._watchers.delete(resolved);
+            }
+            try {
+                watcher.close();
+            } catch {
+                // Ignore watcher close errors
+            }
+        };
+        if (tryRecursive && !expectFile) {
+            try {
+                const watcher = fs.watch(resolved, { persistent: false, recursive: true }, onEvent);
+                watcher.on('error', () => onWatcherError(watcher));
+                this._watchers.set(resolved, watcher);
+                usedRecursive = true;
+            } catch {
+                usedRecursive = false;
+            }
+        }
+
+        if (!usedRecursive) {
+            try {
+                const watcher = fs.watch(resolved, { persistent: false }, onEvent);
+                watcher.on('error', () => onWatcherError(watcher));
+                this._watchers.set(resolved, watcher);
+            } catch {
+                return false;
+            }
+        }
+        return usedRecursive;
+    }
+
+    _watchDirectoryTree(dirPath, depth = 0) {
+        if (depth > 8 || this._watchers.size >= MAX_DIRECTORY_WATCHERS) {
+            return;
+        }
+        const supportsNativeRecursive = process.platform === 'darwin' || process.platform === 'win32';
+        const usedRecursive = this._attachWatcher(dirPath, {
+            expectFile: false,
+            tryRecursive: supportsNativeRecursive,
+        });
+        if (usedRecursive) {
+            return;
+        }
+        let entries;
+        try {
+            entries = fs.readdirSync(dirPath, { withFileTypes: true });
+        } catch {
+            return;
+        }
+        for (const entry of entries) {
+            if (this._watchers.size >= MAX_DIRECTORY_WATCHERS) {
+                break;
+            }
+            if (!entry.isDirectory() || entry.isSymbolicLink()) {
+                continue;
+            }
+            if (EXCLUDED_DIR_NAMES.has(entry.name) || entry.name === STATE_DIR_NAME || entry.name.startsWith('.sb-sync')) {
+                continue;
+            }
+            this._watchDirectoryTree(path.join(dirPath, entry.name), depth + 1);
+        }
+    }
+
     _startWatchers() {
         const dataRoot = this.store.dataRoot;
         if (typeof dataRoot !== 'string' || !dataRoot) {
             return;
         }
 
-        const attachWatch = (targetPath, { expectFile = false } = {}) => {
-            let stat;
-            try {
-                stat = fs.lstatSync(targetPath);
-            } catch {
-                return;
-            }
-            if (stat.isSymbolicLink()) {
-                return;
-            }
-            if (expectFile ? !stat.isFile() : !stat.isDirectory()) {
-                return;
-            }
-
-            try {
-                const watcher = fs.watch(targetPath, { persistent: false }, (_eventType, filename) => {
-                    if (!this.running) {
-                        return;
-                    }
-                    if (shouldIgnoreWatchedFilename(filename)) {
-                        return;
-                    }
-                    if (this._runningPeers.size > 0 || Date.now() < this._suppressWatchUntil) {
-                        return;
-                    }
-                    this.notifyLocalChange();
-                });
-                watcher.on('error', () => {
-                    // Best-effort watching; ignore runtime watcher errors
-                });
-                this._watchers.push(watcher);
-            } catch {
-                // Ignore watch errors (e.g. EMFILE, ENOSPC, unsupported platform)
-            }
-        };
+        // Watch dataRoot itself so folders/files created after boot (e.g. first chat) are picked up dynamically.
+        this._attachWatcher(dataRoot, { expectFile: false, tryRecursive: false, rootWatcher: true });
 
         for (const dirName of SYNC_DIRS) {
-            attachWatch(path.join(dataRoot, dirName), { expectFile: false });
+            this._watchDirectoryTree(path.join(dataRoot, dirName), 0);
         }
         for (const fileName of SYNC_FILES) {
-            attachWatch(path.join(dataRoot, fileName), { expectFile: true });
+            this._attachWatcher(path.join(dataRoot, fileName), { expectFile: true });
         }
     }
 
@@ -358,14 +455,14 @@ export class AutoSyncController {
         }
         this._peerDebounceTimers.clear();
 
-        for (const watcher of this._watchers) {
+        for (const watcher of this._watchers.values()) {
             try {
                 watcher.close();
             } catch {
                 // Ignore watcher close errors
             }
         }
-        this._watchers = [];
+        this._watchers.clear();
     }
 
     async handlePeerSeen({ peerId, host, port } = {}) {
@@ -522,14 +619,19 @@ export class AutoSyncController {
                 this.peerBackoffs.delete(id);
                 this._lastAutoSyncAt = new Date().toISOString();
                 this._lastError = null;
-                this._suppressWatchUntil = Date.now() + SELF_WRITE_SUPPRESS_MS;
+                const pulledPaths = Array.isArray(syncResult?.pulledPaths)
+                    ? [...syncResult.pulledPaths]
+                    : (Array.isArray(syncResult?.pulled) ? [...syncResult.pulled] : []);
+                const deletedLocalCount = Number(syncResult?.summary?.deletedLocal) || 0;
+                const conflictsCount = Number(syncResult?.summary?.conflicts) || 0;
+                if (pulledPaths.length > 0 || deletedLocalCount > 0 || conflictsCount > 0) {
+                    this._suppressWatchUntil = Date.now() + SELF_WRITE_SUPPRESS_MS;
+                }
                 results.push({
                     peerId: id,
                     ok: true,
                     summary: syncResult?.summary || null,
-                    pulledPaths: Array.isArray(syncResult?.pulledPaths)
-                        ? [...syncResult.pulledPaths]
-                        : (Array.isArray(syncResult?.pulled) ? [...syncResult.pulled] : []),
+                    pulledPaths,
                 });
             } catch (err) {
                 if (err?.message === 'Sync already in progress for this peer') {
