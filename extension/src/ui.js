@@ -408,15 +408,14 @@ export function mountSyncPanel({ container, getContext, onPluginAvailable } = {}
     content.appendChild(thisDeviceCard);
 
     // 2. Plugin Unavailable Card + Offline File Bundle Fallback (Android APK / plugin-less mode)
-    const unavailableCard = el('div', 'sbsync-card sbsync-section sbsync-hidden');
-    const unavailableTitle = el('div', 'sbsync-section-title', 'Server Plugin Not Active');
+    const unavailableCard = el('div', 'sbsync-panel sbsync-hidden');
+    const restrictedNotice = el('div', 'sbsync-card sbsync-section sbsync-hidden');
+    const unavailableTitle = el('div', 'sbsync-section-title', 'Access Restricted');
     const unavailableBody = el('p', 'sbsync-muted');
-    const unavailableDesktop = el('p', 'sbsync-muted');
-    const retryBtn = el('button', 'sbsync-btn sbsync-btn-primary', 'Retry');
-    retryBtn.type = 'button';
+    restrictedNotice.append(unavailableTitle, unavailableBody);
 
     const bundleFallbackCard = el('div', 'sbsync-bundle-card');
-    bundleFallbackCard.appendChild(el('div', 'sbsync-section-title', 'Offline File Bundle (Android & No-Plugin Mode)'));
+    bundleFallbackCard.appendChild(el('div', 'sbsync-section-title', 'Offline File Bundle'));
     bundleFallbackCard.appendChild(
         el(
             'p',
@@ -442,7 +441,21 @@ export function mountSyncPanel({ container, getContext, onPluginAvailable } = {}
     bundleFallbackCard.append(bundleActionsRow, bundleStatusEl, bundleReloadBtn);
 
     const bundleFallbackHost = el('div', '');
-    unavailableCard.append(unavailableTitle, unavailableBody, unavailableDesktop, retryBtn, bundleFallbackHost);
+
+    const desktopPluginDetails = el('details', 'sbsync-details');
+    desktopPluginDetails.appendChild(el('summary', '', 'Enable live Wi-Fi sync (Desktop / Docker / Termux)'));
+    const desktopPluginBody = el('div', 'sbsync-details-body');
+    const unavailableDesktop = el(
+        'p',
+        'sbsync-muted',
+        'Run "node scripts/install-plugin.mjs" inside the extension folder (or enable server plugins in config.yaml) and restart SillyBunny for automatic Wi-Fi & Tailscale sync.',
+    );
+    const retryBtn = el('button', 'sbsync-btn', 'Check for Plugin');
+    retryBtn.type = 'button';
+    desktopPluginBody.append(unavailableDesktop, retryBtn);
+    desktopPluginDetails.appendChild(desktopPluginBody);
+
+    unavailableCard.append(restrictedNotice, bundleFallbackHost, desktopPluginDetails);
     content.appendChild(unavailableCard);
 
     // Main panel (shown when server plugin is active)
@@ -1272,7 +1285,11 @@ export function mountSyncPanel({ container, getContext, onPluginAvailable } = {}
         const peers = Array.isArray(status?.peers) ? status.peers : [];
         if (peers.length === 0) {
             peersList.appendChild(
-                el('div', 'sbsync-muted', 'No paired devices yet. Tap Pair on a nearby device above to get started.'),
+                el(
+                    'div',
+                    'sbsync-muted',
+                    'No paired devices yet. When another SillyBunny device appears under Nearby on Wi-Fi, tap Pair to connect.',
+                ),
             );
             return;
         }
@@ -1975,6 +1992,9 @@ export function mountSyncPanel({ container, getContext, onPluginAvailable } = {}
         state.status = status;
         unavailableCard.classList.add('sbsync-hidden');
         mainPanel.classList.remove('sbsync-hidden');
+        shuffleNameBtn.classList.remove('sbsync-hidden');
+        editNameBtn.classList.remove('sbsync-hidden');
+        autoSyncPill.classList.remove('sbsync-hidden');
         if (bundleFallbackCard.parentNode !== bundleMainHost) {
             bundleMainHost.appendChild(bundleFallbackCard);
         }
@@ -2081,24 +2101,33 @@ export function mountSyncPanel({ container, getContext, onPluginAvailable } = {}
         }
         mainPanel.classList.add('sbsync-hidden');
         unavailableCard.classList.remove('sbsync-hidden');
-        statusPill.dataset.state = 'error';
-        statusShape.textContent = '\u25B2';
-        statusText.textContent = 'Unavailable';
+        closeInlineRename();
+        shuffleNameBtn.classList.add('sbsync-hidden');
+        editNameBtn.classList.add('sbsync-hidden');
+        autoSyncPill.classList.add('sbsync-hidden');
         autoSyncPill.dataset.state = 'off';
         autoSyncShape.textContent = '\u25CB';
         autoSyncText.textContent = 'Auto-Sync: Off';
 
         if (err?.status === 403) {
+            thisMetaEl.textContent = 'Access restricted';
+            statusPill.dataset.state = 'error';
+            statusShape.textContent = '\u25B2';
+            statusText.textContent = 'Restricted';
             unavailableTitle.textContent = 'Access Restricted';
             unavailableBody.textContent = err.message || 'This account does not have permission to use SillyBunny Sync.';
-            unavailableDesktop.textContent = '';
+            restrictedNotice.classList.remove('sbsync-hidden');
+            desktopPluginDetails.classList.add('sbsync-hidden');
             bundleFallbackCard.classList.add('sbsync-hidden');
             return;
         }
 
-        unavailableTitle.textContent = 'Live Wi-Fi Sync Plugin Not Active';
-        unavailableBody.textContent = 'On desktop/Docker/Termux, run "node scripts/install-plugin.mjs" inside the extension folder (or enable server plugins in config.yaml) and restart SillyBunny for automatic Wi-Fi sync.';
-        unavailableDesktop.textContent = 'On Android APK (or without the server plugin), use Offline File Bundle below to export and merge chats & character cards directly.';
+        thisMetaEl.textContent = 'Offline bundle mode · no server plugin';
+        statusPill.dataset.state = 'bundle';
+        statusShape.textContent = '\u25CF';
+        statusText.textContent = 'Offline Bundle';
+        restrictedNotice.classList.add('sbsync-hidden');
+        desktopPluginDetails.classList.remove('sbsync-hidden');
         if (bundleFallbackCard.parentNode !== bundleFallbackHost) {
             bundleFallbackHost.appendChild(bundleFallbackCard);
         }
@@ -2681,6 +2710,7 @@ export function mountSyncPanel({ container, getContext, onPluginAvailable } = {}
 
     return {
         refresh,
+        showOfflineFallback: () => showUnavailable({ status: 404 }),
         destroy,
     };
 }

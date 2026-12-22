@@ -1,6 +1,10 @@
 const API_BASE = '/api/plugins/sillybunny-sync';
 const BACKGROUND_POLL_MS = 10_000;
 const ACK_KEY = 'sbsync_ack_pull_key_v1';
+const UI_ACK_KEY = 'sbsync:lastPulledAck';
+const BUNDLE_DEVICE_ID_KEY = 'sbsync:bundleDeviceId';
+const BUNDLE_BASES_KEY = 'sbsync:bundlePeerBases';
+const BUNDLE_SETTINGS_NS = 'sillybunny_sync_bundles';
 
 let active = false;
 let disabledByHook = false;
@@ -260,7 +264,9 @@ function ensureUiLoaded(st, gen) {
     st.banner = null;
     clearPairToast(st);
     if (st.ui) {
-        st.ui.refresh?.({ silent: true });
+        if (st.plugin !== 'unavailable') {
+            st.ui.refresh?.({ silent: true });
+        }
         return;
     }
     if (st.uiPromise) {
@@ -286,7 +292,11 @@ function ensureUiLoaded(st, gen) {
                 }
             },
         });
-        st.ui.refresh?.({ silent: true });
+        if (st.plugin === 'unavailable') {
+            st.ui.showOfflineFallback?.();
+        } else {
+            st.ui.refresh?.({ silent: true });
+        }
     }).catch((err) => {
         console.error('[SillyBunny Sync] failed to load UI:', err);
     }).finally(() => {
@@ -373,6 +383,7 @@ export function activate() {
         plugin: 'unknown',
         sentBusy: false,
         pollTimer: null,
+        wakeTimer: null,
         baselinePullKey: null,
         cleanups: [],
     };
@@ -413,7 +424,8 @@ export function activate() {
 
     // Lightweight wake-up check so this device becomes discoverable on Wi-Fi
     // and can receive incoming pair notifications without opening the drawer first.
-    setTimeout(() => {
+    st.wakeTimer = setTimeout(() => {
+        st.wakeTimer = null;
         pollStatusOnce(st, gen, true);
     }, 800);
 }
@@ -430,6 +442,9 @@ export function disable() {
     state = null;
     if (!st) {
         return;
+    }
+    if (st.wakeTimer !== null) {
+        clearTimeout(st.wakeTimer);
     }
     if (st.pollTimer !== null) {
         clearInterval(st.pollTimer);
@@ -452,6 +467,35 @@ export function disable() {
     clearPairToast(st);
     st.banner?.remove();
     st.root?.remove();
+}
+
+export function clean() {
+    disable();
+    try {
+        globalThis.sessionStorage?.removeItem(ACK_KEY);
+        globalThis.sessionStorage?.removeItem(UI_ACK_KEY);
+    } catch {
+        // Ignore storage cleanup errors
+    }
+    try {
+        globalThis.localStorage?.removeItem(BUNDLE_DEVICE_ID_KEY);
+        globalThis.localStorage?.removeItem(BUNDLE_BASES_KEY);
+    } catch {
+        // Ignore storage cleanup errors
+    }
+    try {
+        const ctx = getContext();
+        if (
+            ctx?.extensionSettings &&
+            typeof ctx.extensionSettings === 'object' &&
+            Object.prototype.hasOwnProperty.call(ctx.extensionSettings, BUNDLE_SETTINGS_NS)
+        ) {
+            delete ctx.extensionSettings[BUNDLE_SETTINGS_NS];
+            ctx.saveSettingsDebounced?.();
+        }
+    } catch {
+        // Ignore context cleanup errors
+    }
 }
 
 const autoRun = () => {

@@ -1,4 +1,4 @@
-# SillyBunny Sync (`v0.6.0`)
+# SillyBunny Sync (`v0.6.1`)
 
 Local, zero-cloud sync for SillyBunny. Move chats, characters, presets, and settings between your devices over Wi-Fi, Tailscale, or offline `.zip` bundles — with zero external dependencies.
 
@@ -45,6 +45,11 @@ Requires Node.js >= 22.13 or Bun. No `npm install` needed.
 - **Generation-aware Auto-Sync:** Pauses background sync while SillyBunny is actively generating a reply and resumes when done.
 - **API keys opt-in:** `secrets.json` is never synced unless explicitly enabled on both devices.
 - **Reload after sync:** Because SillyBunny caches characters and settings in memory, restart SillyBunny (or refresh the tab for small chat-only updates) after pulling changes.
+
+## SillyBunny v2.0 RC2 Notes
+
+- **`privateAddressWhitelist` when `listen: true`:** SillyBunny v2.0 RC2 (ST 1.20.1) defaults `privateAddressWhitelist.mode` to `auto`, which turns on when `listen: true` or user accounts are enabled in `config.yaml`. Loopback and Tailscale (`100.64.0.0/10`) stay allowed, while LAN ranges such as `192.168.0.0/16` are blocked for server-side HTTP requests and extension git remotes unless listed under `privateAddressWhitelist.allowedRanges`.
+- **World Info `characterFilter` across versions:** SillyBunny v2.0 RC2 (ST 1.20.1) saves World Info `characterFilter` in a new array format that ST 1.19 / SillyBunny v2.0 RC1 cannot read. Keep both devices on the same version (or uncheck **Settings & Presets** / avoid syncing `worlds/` between RC1 and RC2) until both devices are updated.
 
 ## Checks
 

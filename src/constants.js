@@ -120,7 +120,7 @@ export const DEVICE_LOCAL_POWER_USER_KEYS = Object.freeze(new Set([
     'enableZenSliders',
 ]));
 
-export const DEVICE_LOCAL_POWER_USER_PATTERN = /^(?:desktop_|mobile_|sb_.*(?:layout|topbar|nav|viewport|panel|drawer))/i;
+export const DEVICE_LOCAL_POWER_USER_PATTERN = /^(?:desktop_|mobile_|android_|ios_webkit_|sb_.*(?:layout|topbar|nav|viewport|panel|drawer))/i;
 
 export const SYNC_DIRS = Object.freeze([
     'worlds',
